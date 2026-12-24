@@ -1,4 +1,4 @@
-import org.bytedeco.inferrax.fusion.QwenFusionPipeline;
+import org.bytedeco.QwenFusionPipeline;
 import java.nio.file.*;
 import java.util.*;
 

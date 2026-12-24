@@ -1,7 +1,7 @@
 
-import org.bytedeco.inferrax.transpiled.*;
-import org.bytedeco.inferrax.replica.*;
-import org.bytedeco.inferrax.router.InferraxRouter;
+import org.bytedeco.*;
+import org.bytedeco.core.*;
+import org.bytedeco.InferraxRouter;
 import java.nio.file.*;
 import java.util.*;
 public class Ex2MoeSlruCheckpoint {
@@ -14,7 +14,7 @@ public class Ex2MoeSlruCheckpoint {
   float[] input=Common.mat(width,0.4f);
   Common.R.nextBytes(packed);
   for(int i=0;i<scales.length;i++) scales[i]=0.01f+Math.abs(Common.gauss())*0.05f;
-  float[] tOut=TranspiledCodecs.MoeReference(width,hidden,experts,topK,router,packed,scales,input);
+  float[] tOut=Codecs.MoeReference(width,hidden,experts,topK,router,packed,scales,input);
   float[] rOut=ReplicaCodecs.MoeReference(width,hidden,experts,topK,router,packed,scales,input);
   float md=Common.maxAbsDiff(tOut,rOut);
   System.out.printf("EX2 moe maxdiff=%.3g y0=%.6f%n", md, tOut[0]);
@@ -39,7 +39,7 @@ public class Ex2MoeSlruCheckpoint {
       }
     }
     // direct row parity
-    try(TranspiledCheckpoint tc=TranspiledCheckpoint.Open(dir); ReplicaCheckpoint rc=ReplicaCheckpoint.Open(dir)){
+    try(Checkpoint tc=Checkpoint.Open(dir); ReplicaCheckpoint rc=ReplicaCheckpoint.Open(dir)){
       float[] tr=tc.Row("model.embed_tokens",0), rr=rc.Row("model.embed_tokens",0);
       float d=Common.maxAbsDiff(tr,rr); System.out.printf("EX2 embed row0 maxdiff=%.3g len=%d%n", d, tr.length);
       if(d>1e-5f) throw new AssertionError("embed row diff "+d);
