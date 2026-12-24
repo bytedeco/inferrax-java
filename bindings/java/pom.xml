@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.bytedeco</groupId>
+  <artifactId>inferrax-parent</artifactId>
+  <version>0.1.0-1.5.14</version>
+  <packaging>pom</packaging>
+  <name>inferrax (Java bindings)</name>
+  <description>inferrax 0.1.0 full Rust-to-Java transpilation (C ABI + JNI) and bit-exact pure-Java replication, fused with tokenizers, safetensors and PyTorch Qwen3.</description>
+  <url>https://github.com/erfanzar/inferrax</url>
+  <licenses><license><name>MIT License</name><url>https://github.com/erfanzar/inferrax/blob/main/LICENSE</url><distribution>repo</distribution></license></licenses>
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <maven.compiler.release>22</maven.compiler.release>
+    <inferrax.build.dir>${project.basedir}/build</inferrax.build.dir>
+    <inferrax.native.library>inferrax_jni</inferrax.native.library>
+    <pytorch.version>2.16.0-1.5.14</pytorch.version>
+    <javacpp.version>1.5.14</javacpp.version>
+    <safetensors.version>0.9.0-1.5.14</safetensors.version>
+    <json.version>20260814</json.version>
+  </properties>
+  <modules>
+    <module>inferrax</module>
+    <module>inferrax-native</module>
+  </modules>
+</project>
