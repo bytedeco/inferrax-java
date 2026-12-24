@@ -1,6 +1,6 @@
 
-import org.bytedeco.*;
-import org.bytedeco.core.*;
+import org.bytedeco.inferrax.*;
+import org.bytedeco.inferrax.core.*;
 import java.util.*;
 public class Ex1QuantOlympics {
  public static void main(String[] a){

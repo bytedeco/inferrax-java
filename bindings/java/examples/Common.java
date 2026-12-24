@@ -1,7 +1,7 @@
 
-import org.bytedeco.*;
-import org.bytedeco.core.*;
-import org.bytedeco.InferraxRouter;
+import org.bytedeco.inferrax.*;
+import org.bytedeco.inferrax.core.*;
+import org.bytedeco.inferrax.InferraxRouter;
 import java.util.*;
 public final class Common {
   static final Random R=new Random(20261224L);

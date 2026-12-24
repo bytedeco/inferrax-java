@@ -1,10 +1,10 @@
 
-import org.bytedeco.*;
-import org.bytedeco.core.*;
-import org.bytedeco.InferraxRouter;
+import org.bytedeco.inferrax.*;
+import org.bytedeco.inferrax.core.*;
+import org.bytedeco.inferrax.InferraxRouter;
 import java.util.*;
 public class Ex3ContinuousBatchScheduler {
- static List<String> runScenario(org.bytedeco.IInferraxScheduler s){
+ static List<String> runScenario(org.bytedeco.inferrax.core.IInferraxScheduler s){
   List<String> log=new ArrayList<>();
   s.Submit("a", new int[]{1,2,3,4,5}, 3);
   s.Submit("b", new int[]{1,2,3,9,9}, 2);

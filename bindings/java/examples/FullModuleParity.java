@@ -1,5 +1,6 @@
-import org.bytedeco.*;
-import org.bytedeco.InferraxRouter;
+import org.bytedeco.inferrax.*;
+import org.bytedeco.inferrax.core.*;
+import org.bytedeco.inferrax.InferraxRouter;
 import java.util.*;
 
 public class FullModuleParity {
@@ -161,8 +162,8 @@ public class FullModuleParity {
    var la1=layT.LayoutChecked(32,2,1,32,4,32,4,4); var la2=layR.LayoutChecked(32,2,1,32,4,32,4,4);
    eq("linear.layout.aff.ws",la1.WeightStride,la2.WeightStride); eq("linear.layout.aff.ps",la1.ParamStride,la2.ParamStride); eq("linear.layout.aff.bits",la1.Bits,la2.Bits);
    // attention State validate: conv=1 dims nk=2 heads=4 dk=8 dv=8 -> expected (2*2*8+4*8)*1+2*4+8=80
-   var sh=new org.bytedeco.linear.attention.Shape(2,4,8,8,1,1,4,0,1e-6f,10000f,0f,0);
-   var qs=new org.bytedeco.linear.attention.QsaShape(0,0,0,0);
+   var sh=new org.bytedeco.inferrax.linear.attention.Shape(2,4,8,8,1,1,4,0,1e-6f,10000f,0f,0);
+   var qs=new org.bytedeco.inferrax.linear.attention.QsaShape(0,0,0,0);
    float[] wts=new float[80]; Arrays.fill(wts,0.01f);
    layT.StateValidate(sh,qs,wts); layR.StateValidate(sh,qs,wts);
    try{ layT.StateValidate(sh,qs,new float[79]); throw new AssertionError("state len"); }catch(IllegalArgumentException|IllegalStateException e){}

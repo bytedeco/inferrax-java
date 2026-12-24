@@ -1,6 +1,7 @@
-import org.bytedeco.*;
-import org.bytedeco.InferraxRouter;
-import org.bytedeco.QuantFormat;
+import org.bytedeco.inferrax.*;
+import org.bytedeco.inferrax.core.*;
+import org.bytedeco.inferrax.InferraxRouter;
+import org.bytedeco.inferrax.QuantFormat;
 import org.bytedeco.pytorch.*;
 import org.bytedeco.pytorch.global.torch;
 import java.util.*;

@@ -6,7 +6,7 @@ Full Rust-to-Java transpilation **and** bit-exact pure-Java replication of
 
 - Maven: `org.bytedeco:inferrax:0.1.0-1.5.14` (+ `inferrax-native` classifier jar with `libinferrax_jni.so`)
 - Entry points: `InferraxRouter` (backend-selecting, default transpiled Rust), `QwenFusionPipeline` (CUDA generation)
-- PascalCase APIs with explicit inheritance: `IInferrax*` ← `AbstractInferrax*` ← `Transpiled*`/`Replica*`
+- All code under `org.bytedeco.inferrax.*` — transpiled JNI glue/structs at `org.bytedeco.inferrax[.module].*`, interfaces + `AbstractInferrax*` (concrete shared behaviour) + `Replica*` in `org.bytedeco.inferrax.core.*`. PascalCase APIs: `IInferrax*` ← `AbstractInferrax*` ← `<Module>` (transpiled) / `Replica<Module>`
 - `pytorch.Tensor` interop via `InferraxTensor` (upstream 0.1.0 uses plain slices + SafeTensors views)
 
 ```bash

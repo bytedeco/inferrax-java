@@ -1,7 +1,7 @@
 
-import org.bytedeco.*;
-import org.bytedeco.core.*;
-import org.bytedeco.InferraxRouter;
+import org.bytedeco.inferrax.*;
+import org.bytedeco.inferrax.core.*;
+import org.bytedeco.inferrax.InferraxRouter;
 import java.util.concurrent.*;
 public class ParityStress {
  public static void main(String[] a)throws Exception{

@@ -13,5 +13,5 @@ OUT=inferrax-native/src/main/resources/libinferrax_jni.so
 mkdir -p "$(dirname "$OUT")"
 g++ -O2 -fPIC -shared -std=c++17 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -Inative/include native/jni/inferrax_jni.cpp "$STATIC_LIB" -lpthread -ldl -o "$OUT"
 echo "== [3/3] verify =="
-ls -lh "$OUT"; nm -D "$OUT" > /tmp/inferrax_symbols.txt || true; grep -E " T Java_org_bytedeco_inferrax" /tmp/inferrax_symbols.txt | head -5 || true
+ls -lh "$OUT"; nm -D "$OUT" > /tmp/inferrax_symbols.txt || true; grep -E " T Java_org_bytedeco_inferrax_NativeInferraxJNI" /tmp/inferrax_symbols.txt | head -5 || true
 echo "native build OK -> $OUT"

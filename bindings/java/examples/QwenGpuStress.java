@@ -1,5 +1,5 @@
 
-import org.bytedeco.QwenFusionPipeline;
+import org.bytedeco.inferrax.QwenFusionPipeline;
 import java.nio.file.*;
 public class QwenGpuStress {
  public static void main(String[] a)throws Exception{

@@ -5,13 +5,13 @@ Two legs, one unified PascalCase API, defaulting to the transpiled Rust backend:
 
 | Leg | Package | Implementation |
 |---|---|---|
-| Transpiled | `org.bytedeco.inferrax.transpiled` | Rust portable cores → C ABI (`libnb_inferrax.a`) → JNI (`libinferrax_jni.so`) |
-| Replica | `org.bytedeco.inferrax.replica` | Pure-Java bit-exact replication (no native code) |
-| Router | `org.bytedeco.inferrax.router.InferraxRouter` | Backend selection, default `TRANSPILED`; maps to `SafetensorsRouter.Backend` |
-| Fusion | `org.bytedeco.inferrax.fusion.QwenFusionPipeline` | `FastTokenizer` + zero-copy `WeightLoader` + `Qwen3ForCausalLM` (CUDA) |
-| API | `org.bytedeco.inferrax.api` | `IInferrax{QuantMatrix,Checkpoint,Scheduler,Codecs,Decoder,Generation,Linear,Prism,Qwen,Qwen35,Qwen4,Fixture,Quant,Mistral5,Dflash2,Experts,Vision,Ui,Server,Surgecore}`, `AbstractInferrax*`, `InferraxTensor`, `InferraxVersion` |
+| Transpiled | `org.bytedeco.inferrax` (JNI glue) | Rust portable cores → C ABI (`libnb_inferrax.a`) → JNI (`libinferrax_jni.so`) |
+| Replica | `org.bytedeco.inferrax.core.Replica*` | Pure-Java bit-exact replication (no native code) |
+| Router | `org.bytedeco.inferrax.InferraxRouter` | Backend selection, default `TRANSPILED`; maps to `SafetensorsRouter.Backend` |
+| Fusion | `org.bytedeco.inferrax.QwenFusionPipeline` | `FastTokenizer` + zero-copy `WeightLoader` + `Qwen3ForCausalLM` (CUDA) |
+| API | `org.bytedeco.inferrax.core` (interfaces/abstract) + `org.bytedeco.inferrax` (glue, structs in subpackages) | `IInferrax{QuantMatrix,Checkpoint,Scheduler,Codecs,Decoder,Generation,Linear,Prism,Qwen,Qwen35,Qwen4,Fixture,Quant,Mistral5,Dflash2,Experts,Vision,Ui,Server,Surgecore}`, `AbstractInferrax*`, `InferraxTensor`, `InferraxVersion` |
 
-Inheritance: `IInferrax*` ← `AbstractInferrax*` ← `Transpiled*` / `Replica*`.
+Inheritance: `org.bytedeco.inferrax.core.IInferrax*` ← `org.bytedeco.inferrax.core.AbstractInferrax*` (concrete shared behaviour: validation, delegate/replica-oracle defaults) ← `org.bytedeco.inferrax.<Module>` (transpiled JNI) / `org.bytedeco.inferrax.core.Replica<Module>` (pure Java). All code lives under `org.bytedeco.inferrax.*`; structs are flattened under `org.bytedeco.inferrax.<module>.*`.
 All public interface methods are PascalCase (`Rows()`, `Matmul()`, `Submit()`, `Plan()`, `Commit()`, …);
 only JDK/external receivers keep lowercase (`close()`, `Map.isEmpty()`, `FastTokenizer.decode()`).
 
@@ -20,7 +20,7 @@ only JDK/external receivers keep lowercase (`close()`, `Map.isEmpty()`, `FastTok
 - Artifact: `org.bytedeco:inferrax:0.1.0-1.5.14` (`InferraxVersion.ArtifactVersion`), shim crate `nb_inferrax 0.1.0`.
 - Covered (full-module transpilation, every `src/` + `vendor/surgecore/src/` module): all 12 `QuantFormat`s
   + 256-byte plane layout, scalar codecs (BF16/FP16/UE8M0/FP4-E2M1/FP8-E4M3), checkpoint, scheduler,
-  and one PascalCase `IInferrax<Module>` / `AbstractInferrax<Module>` / `Transpiled<Module>` / `Replica<Module>`
+  and one PascalCase `IInferrax<Module>` / `AbstractInferrax<Module>` / `<Module>` (transpiled) / `Replica<Module>`
   quartet per module — `decoder` (greedy, verify-prefix), `generation` (SIGINT bridge, CLI positive parsing),
   `linear` (all-finite, MemoryStats, prefill constants), `prism` (Sylvester-Walsh signed Hadamard 512–4096),
   `qwen` (RMSNorm offset), `qwen35` (norm-offset convention), `qwen4` (sigmoid, ShortConv planes, NGram rows),
@@ -42,7 +42,7 @@ only JDK/external receivers keep lowercase (`close()`, `Map.isEmpty()`, `FastTok
 
 Upstream inferrax 0.1.0 has **no standalone Tensor type** — portable cores take `&[f32]`/`&[u8]` slices and
 checkpoint views are `safetensors::Dtype`/`SafeTensors`. The Java side therefore bridges plain arrays with
-`org.bytedeco.pytorch.Tensor` via `org.bytedeco.inferrax.api.InferraxTensor` (PascalCase):
+`org.bytedeco.pytorch.Tensor` via `org.bytedeco.inferrax.InferraxTensor` (PascalCase):
 
 ```java
 Tensor w = InferraxTensor.FromFloatArray(weights, rows, cols);   // float[] -> Tensor (caller owns it)
@@ -58,9 +58,9 @@ SafeTensors-backed flows need no conversion: `InferraxRouter.OpenCheckpoint(dir)
 ## Quick start
 
 ```java
-import org.bytedeco.inferrax.router.*;
-import org.bytedeco.inferrax.api.*;
-import org.bytedeco.inferrax.transpiled.QuantFormat;
+import org.bytedeco.inferrax.*;
+import org.bytedeco.inferrax.core.*;
+import org.bytedeco.inferrax.QuantFormat;
 
 try (IInferraxQuantMatrix m = InferraxRouter.QuantFromF32(QuantFormat.MXFP4, 8, 128, w)) {
   float[] y = m.Matmul(x);
