@@ -1031,3 +1031,700 @@ fn sample_f(state:&mut u32)->f32{ (next_bits(state)>>21) as f32*(1.0/1024.0)-1.0
 #[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_free_string(p:*mut c_char){
     if !p.is_null() { unsafe { drop(CString::from_raw(p)); } }
 }
+
+// ---------- Full-module transpilation (round 2): shared helpers ----------
+fn dot_f(a:&[f32],b:&[f32])->f32{ a.iter().zip(b.iter()).map(|(x,y)| x*y).sum() }
+fn rms_inplace(x:&mut [f32],w:&[f32],eps:f32,offset:f32){
+    if x.is_empty(){return;}
+    let inv=(dot_f(x,x)/x.len() as f32+eps).sqrt().recip();
+    for (v,ww) in x.iter_mut().zip(w.iter()){ *v*=inv*(ww+offset); }
+}
+fn i32_slice(p:*const i32,n:i32)->Result<Vec<i32>,String>{
+    if n<0{return Err("negative length".into());} if n==0{return Ok(vec![]);}
+    if p.is_null(){return Err("null i32 pointer".into());}
+    Ok(unsafe{std::slice::from_raw_parts(p,n as usize)}.to_vec())
+}
+fn write_i32(p:*mut i32,xs:&[i32],cap:i32)->i32{
+    if cap<xs.len() as i32||p.is_null(){return -1;}
+    unsafe{std::ptr::copy_nonoverlapping(xs.as_ptr(),p,xs.len());} xs.len() as i32
+}
+fn write_bytes(p:*mut u8,xs:&[u8],cap:i32)->i32{
+    if cap<xs.len() as i32||p.is_null(){return -1;}
+    unsafe{std::ptr::copy_nonoverlapping(xs.as_ptr(),p,xs.len());} xs.len() as i32
+}
+fn write_i64(p:*mut i64,xs:&[i64],cap:i32)->i32{
+    if cap<xs.len() as i32||p.is_null(){return -1;}
+    unsafe{std::ptr::copy_nonoverlapping(xs.as_ptr(),p,xs.len());} xs.len() as i32
+}
+fn f64_slice(p:*const f64,n:i32)->Result<Vec<f64>,String>{
+    if n<0{return Err("negative length".into());} if n==0{return Ok(vec![]);}
+    if p.is_null(){return Err("null f64 pointer".into());}
+    Ok(unsafe{std::slice::from_raw_parts(p,n as usize)}.to_vec())
+}
+
+// ---------- generation: SIGINT bridge counters (async-signal-safe atomics) ----------
+static SIGINT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static INTERRUPT_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_request_interrupt(){ SIGINT_COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed); INTERRUPT_FLAG.store(true,std::sync::atomic::Ordering::Relaxed); }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_clear_interrupt(){ SIGINT_COUNT.store(0,std::sync::atomic::Ordering::Relaxed); INTERRUPT_FLAG.store(false,std::sync::atomic::Ordering::Relaxed); }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_sigint_count()->i32{ SIGINT_COUNT.load(std::sync::atomic::Ordering::Relaxed) as i32 }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_interrupt_requested()->i32{ if INTERRUPT_FLAG.load(std::sync::atomic::Ordering::Relaxed){1}else{0} }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_generation_positive(name:*const c_char,value:*const c_char,max:i32)->i32{
+    let (nm,v)=(rs(name),rs(value));
+    match v.trim().parse::<i64>(){ Ok(n) if n>=1&&n<=max as i64=>n as i32, _=>{set_err(&format!("{nm} must be between 1 and {max}")); -1} }
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_is_help_flag(s:*const c_char)->i32{ let v=rs(s); if v=="-h"||v=="--help"{1}else{0} }
+
+// ---------- linear: all_finite + process memory stats ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_all_finite(p:*const f32,n:i32)->i32{
+    match f32_slice(p,n){ Ok(v)=>{ let m=v.iter().map(|x| x.to_bits()&0x7fff_ffffu32).fold(0u32,u32::max); if m<f32::INFINITY.to_bits(){1}else{0} }, Err(_)=>0 }
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_memory_stats_json()->*const c_char{
+    let mut rss:u64=0; let mut peak:u64=0;
+    if let Ok(s)=std::fs::read_to_string("/proc/self/statm"){
+        let f:Vec<&str>=s.split_whitespace().collect();
+        if f.len()>=2{ if let Ok(pg)=f[1].parse::<u64>(){ rss=pg*4096; } }
+    }
+    if let Ok(s)=std::fs::read_to_string("/proc/self/status"){
+        for line in s.lines(){ if let Some(rest)=line.strip_prefix("VmHWM:"){
+            let kb:u64=rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0); peak=kb*1024;
+        }}
+    }
+    if peak==0{peak=rss;}
+    cs(&serde_json::json!({"phys_footprint_bytes":rss,"phys_footprint_peak_bytes":peak,"rss_peak_bytes":peak,"metal_allocated_bytes":0}).to_string())
+}
+
+// ---------- decoder: speculative verification prefix ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_verify_prefix_len(pred:*const i32,pn:i32,drafts:*const i32,dn:i32)->i32{
+    let run=||->Result<i32,String>{
+        let p=i32_slice(pred,pn)?; let d=i32_slice(drafts,dn)?;
+        Ok(p.iter().zip(d.iter()).take_while(|(a,b)| a==b).count() as i32)
+    };
+    match run(){Ok(v)=>v,Err(e)=>{set_err(&e);-1}}
+}
+
+// ---------- fixture: max_error with upstream tolerance ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_fixture_max_error(out:*const f32,exp:*const f32,n:i32)->f32{
+    let run=||->Result<f32,String>{
+        let a=f32_slice(out,n)?; let b=f32_slice(exp,n)?;
+        if a.len()!=b.len(){return Err(format!("output length {}, expected {}",a.len(),b.len()));}
+        let mut maximum=0.0f32;
+        for (i,(&actual,&want)) in a.iter().zip(b.iter()).enumerate(){
+            if !actual.is_finite()||!want.is_finite(){return Err(format!("output[{i}] is nonfinite: got {actual}, expected {want}"));}
+            let error=(actual-want).abs(); let tol=2e-4f32+1e-3*want.abs();
+            if error>tol{return Err(format!("output[{i}]: got {actual}, expected {want}, error {error} exceeds {tol}"));}
+            maximum=maximum.max(error);
+        }
+        Ok(maximum)
+    };
+    match run(){Ok(v)=>v,Err(e)=>{set_err(&e);f32::NAN}}
+}
+
+// ---------- prism: signed Hadamard (Sylvester-Walsh) ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prism_block_valid(block:i32)->i32{ if matches!(block,512|1024|2048|4096){1}else{0} }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_signed_hadamard(x:*const f32,n:i32,signs:*const f32,sn:i32,block:i32,inverse:i32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<Vec<f32>,String>{
+        let mut v=f32_slice(x,n)?; let sg=f32_slice(signs,sn)?; check_f32(&v)?; check_f32(&sg)?;
+        if block<=0||(block as usize)>v.len()||v.len()%(block as usize)!=0{return Err("invalid Hadamard block".into());}
+        if sg.len()<v.len(){return Err("Hadamard signs shorter than input".into());}
+        let b=block as usize; let scale=1.0/(b as f32).sqrt(); let inv=inverse!=0;
+        for (chunk,sgc) in v.chunks_exact_mut(b).zip(sg.chunks_exact(b)){
+            if !inv{ for (lane,s) in chunk.iter_mut().zip(sgc.iter()){*lane*=s;} }
+            let mut stride=1usize;
+            while stride<b{
+                for pair in chunk.chunks_exact_mut(stride*2){
+                    let (lo,hi)=pair.split_at_mut(stride);
+                    for (a,bb) in lo.iter_mut().zip(hi.iter_mut()){ let (u,w)=(*a,*bb); *a=u+w; *bb=u-w; }
+                }
+                stride*=2;
+            }
+            for (lane,s) in chunk.iter_mut().zip(sgc.iter()){ *lane*=scale; if inv{*lane*=s;} }
+        }
+        Ok(v)
+    };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+
+// ---------- qwen: RMSNorm with folded offset ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_rms(x:*const f32,n:i32,w:*const f32,eps:f32,offset:f32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<Vec<f32>,String>{
+        let mut v=f32_slice(x,n)?; let wv=f32_slice(w,n)?; check_f32(&v)?; check_f32(&wv)?;
+        if v.is_empty(){return Err("empty RMSNorm input".into());}
+        rms_inplace(&mut v,&wv,eps,offset); Ok(v)
+    };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+
+// ---------- qwen35: norm offset convention from conv shapes [layers x 3] ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen35_norm_offset(shapes:*const i32,n:i32)->f32{
+    let run=||->Result<f32,String>{
+        let s=i32_slice(shapes,n.checked_mul(3).ok_or("shape count overflow")?)?;
+        let mut offset:Option<f32>=None;
+        for t in s.chunks_exact(3){
+            let (a,b,c)=(t[0],t[1],t[2]);
+            let cur=if a>0&&b==1&&c>1{1.0f32}else if a>0&&c==1&&b>1{0.0f32}else{return Err(format!("ambiguous RMSNorm convention for shape [{a}, {b}, {c}]"));};
+            if let Some(prev)=offset.replace(cur){ if prev!=cur{return Err("mixed Qwen RMSNorm conventions".into());} }
+        }
+        offset.ok_or_else(|| "cannot determine Qwen RMSNorm convention without a hybrid convolution".to_string())
+    };
+    match run(){Ok(v)=>v,Err(e)=>{set_err(&e);f32::NAN}}
+}
+
+// ---------- qwen4: constellation ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_sigmoid_scalar(x:f32)->f32{ sigmoid_f(x) }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_shortconv_planes(w:*const f32,wn:i32,kernel:i32,channels:i32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<Vec<f32>,String>{
+        let wv=f32_slice(w,wn)?; check_f32(&wv)?;
+        if kernel<=0||channels<=0||wv.len()!=kernel as usize*channels as usize{return Err("invalid ShortConv weights".into());}
+        let (k,ch)=(kernel as usize,channels as usize);
+        let mut planes:Vec<f32>=Vec::with_capacity(wv.len());
+        for tap in (0..k).rev(){ planes.extend(wv.chunks_exact(k).map(|w2| w2[tap])); }
+        let _=ch; Ok(planes)
+    };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ngrams_rows(token:i32,vocab:i32,eos:i32,heads_per_order:i32,
+    mult:*const i64,mn:i32,sizes:*const i64,sn:i32,offsets:*const i64,on:i32,prev:*mut i32,pn:i32,out:*mut i32,cap:i32)->i32{
+    let run=||->Result<Vec<i32>,String>{
+        let rd=|p:*const i64,n:i32|->Result<Vec<i64>,String>{ if n<0{return Err("negative length".into());} if n==0{return Ok(vec![]);} if p.is_null(){return Err("null i64".into());} Ok(unsafe{std::slice::from_raw_parts(p,n as usize)}.to_vec()) };
+        let m=rd(mult,mn)?; let sz=rd(sizes,sn)?; let off=rd(offsets,on)?;
+        if eos<0||eos>=vocab||m.len()<2||heads_per_order<=0||(m.len()-1)*(heads_per_order as usize)!=sz.len()||sz.len()!=off.len()
+            ||m.iter().any(|&x| x<=0||x.checked_mul(vocab as i64).is_none()){ return Err("invalid Qwen4 n-gram parameters".into()); }
+        let mut total:i64=0;
+        for (&size,&offset) in sz.iter().zip(off.iter()){
+            if size<=0||offset!=total{return Err("invalid Qwen4 n-gram sizes or offsets".into());}
+            total=total.checked_add(size).ok_or("Qwen4 PLE table overflow")?;
+        }
+        if pn!=(m.len()-1) as i32||prev.is_null(){return Err("invalid n-gram previous state".into());}
+        let mut previous=unsafe{std::slice::from_raw_parts(prev,pn as usize)}.to_vec();
+        let hpo=heads_per_order as usize;
+        let mut hash: i64=(token as i64)*m[0];
+        let mut rows:Vec<i32>=Vec::with_capacity(sz.len());
+        let mut offset:i64=0;
+        for (i,heads) in sz.chunks_exact(hpo).enumerate(){
+            hash^=(previous[i] as i64)*m[i+1];
+            for &size in heads{ rows.push((offset+hash%size) as i32); offset+=size; }
+        }
+        if token==eos{ previous.fill(eos); } else { previous.rotate_right(1); previous[0]=token; }
+        unsafe{std::ptr::copy_nonoverlapping(previous.as_ptr(),prev,previous.len());}
+        Ok(rows)
+    };
+    match run(){Ok(xs)=>write_i32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+
+// ---------- mistral5: wide-residual streams, GDP delta product, routing ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_rms_norm(x:*const f32,n:i32,w:*const f32,eps:f32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<Vec<f32>,String>{ let mut v=f32_slice(x,n)?; let wv=f32_slice(w,n)?; check_f32(&v)?; check_f32(&wv)?; if v.is_empty(){return Err("empty rms_norm".into());} rms_inplace(&mut v,&wv,eps,0.0); Ok(v) };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_dot(a:*const f32,b:*const f32,n:i32)->f32{
+    match (f32_slice(a,n),f32_slice(b,n)){(Ok(x),Ok(y))=>dot_f(&x,&y),_=>f32::NAN}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_accumulate(dst:*mut f32,dn:i32,src:*const f32,sn:i32,scale:f32)->i32{
+    let run=||->Result<Vec<f32>,String>{ let mut d=f32_slice(dst,dn)?; let s=f32_slice(src,sn)?; check_f32(&d)?; check_f32(&s)?; if d.len()!=s.len(){return Err("accumulate length mismatch".into());} for (x,y) in d.iter_mut().zip(s.iter()){*x+=scale*y;} Ok(d) };
+    match run(){Ok(xs)=>{ if !dst.is_null(){unsafe{std::ptr::copy_nonoverlapping(xs.as_ptr(),dst,xs.len());}} xs.len() as i32 },Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_read_streams(streams:*const f32,sn:i32,logits:*const f32,ln:i32,dim:i32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<Vec<f32>,String>{
+        let s=f32_slice(streams,sn)?; let l=f32_slice(logits,ln)?; check_f32(&s)?; check_f32(&l)?;
+        if dim<=0||s.len()%(dim as usize)!=0||l.len()!=s.len()/dim as usize{return Err("read_streams dimensions".into());}
+        let d=dim as usize; let mut read=vec![0.0f32;d];
+        for (stream,&logit) in s.chunks_exact(d).zip(l.iter()){ let g=sigmoid_f(logit); for (x,y) in read.iter_mut().zip(stream.iter()){*x+=g*y;} }
+        Ok(read)
+    };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_write_streams(streams:*mut f32,sn:i32,update:*const f32,un:i32,write_l:*const f32,ret_l:*const f32,ln:i32,max_forget:f32)->i32{
+    let run=||->Result<Vec<f32>,String>{
+        let mut s=f32_slice(streams,sn)?; let u=f32_slice(update,un)?; let w=f32_slice(write_l,ln)?; let r=f32_slice(ret_l,ln)?;
+        check_f32(&s)?; check_f32(&u)?; check_f32(&w)?; check_f32(&r)?;
+        if un<=0||s.len()%(un as usize)!=0||ln as usize!=s.len()/un as usize{return Err("write_streams dimensions".into());}
+        let d=un as usize;
+        for (i,stream) in s.chunks_exact_mut(d).enumerate(){
+            let keep=1.0-max_forget*sigmoid_f(-r[i]); let gain=2.0*sigmoid_f(w[i]);
+            for (x,y) in stream.iter_mut().zip(u.iter()){ *x=keep*(*x)+gain*y; }
+        }
+        Ok(s)
+    };
+    match run(){Ok(xs)=>{unsafe{std::ptr::copy_nonoverlapping(xs.as_ptr(),streams,xs.len());} xs.len() as i32 },Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_activate(x:*const f32,n:i32,clamp:f32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<Vec<f32>,String>{ let v=f32_slice(x,n)?; check_f32(&v)?; if clamp<=0.0||!clamp.is_finite(){return Err("invalid clamp".into());}
+        Ok(v.iter().map(|&a| (clamp*(a.max(0.0)/clamp).tanh()).powi(2)).collect()) };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_route(logits:*const f32,n:i32,bias:*const f32,k:i32,scale:f32,out_ids:*mut i32,out_w:*mut f32,cap:i32)->i32{
+    let run=||->Result<(Vec<i32>,Vec<f32>),String>{
+        let l=f32_slice(logits,n)?; let b=f32_slice(bias,n)?; check_f32(&l)?; check_f32(&b)?;
+        if k<=0||k as usize>l.len()||cap<k||out_ids.is_null()||out_w.is_null(){return Err("invalid route args".into());}
+        let mut routes:Vec<(usize,f32)>=l.iter().map(|&z| sigmoid_f(z)).enumerate().collect();
+        routes.sort_by(|&(i,a),&(j,bb)| (bb+b[j]).total_cmp(&(a+b[i])));
+        routes.truncate(k as usize);
+        let sum: f32=routes.iter().map(|r| r.1).sum::<f32>().max(1e-20);
+        for (_,weight) in &mut routes{ *weight=*weight/sum*scale; }
+        Ok((routes.iter().map(|(i,_)| *i as i32).collect(), routes.iter().map(|(_,w)| *w).collect()))
+    };
+    match run(){Ok((ids,ws))=>{unsafe{std::ptr::copy_nonoverlapping(ids.as_ptr(),out_ids,ids.len()); std::ptr::copy_nonoverlapping(ws.as_ptr(),out_w,ws.len());} ids.len() as i32 },Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_convolve(qkv:*mut f32,qn:i32,weights:*const f32,wn:i32,history:*mut f32,hn:i32)->i32{
+    let run=||->Result<(Vec<f32>,Vec<f32>),String>{
+        let mut q=f32_slice(qkv,qn)?; let w=f32_slice(weights,wn)?; let mut h=f32_slice(history,hn)?;
+        check_f32(&q)?; check_f32(&w)?; check_f32(&h)?;
+        if q.is_empty()||w.is_empty()||w.len()%q.len()!=0{return Err("convolve dimensions".into());}
+        let kernel=w.len()/q.len(); let past=kernel.saturating_sub(1);
+        if h.len()!=q.len()*past{return Err("convolve history length".into());}
+        for i in 0..q.len(){
+            let ww=&w[i*kernel..(i+1)*kernel]; let hh=&mut h[i*past..(i+1)*past];
+            let y=dot_f(hh,&ww[..past])+q[i]*ww[past];
+            if past>0{ hh.copy_within(1..,0); hh[past-1]=q[i]; }
+            q[i]=y*sigmoid_f(y);
+        }
+        Ok((q,h))
+    };
+    match run(){Ok((q,h))=>{unsafe{std::ptr::copy_nonoverlapping(q.as_ptr(),qkv,q.len()); if hn>0{std::ptr::copy_nonoverlapping(h.as_ptr(),history,h.len());}} q.len() as i32 },Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_decay(logit:f32,dt_bias:f32,a_log:f32)->f32{
+    let dt=logit+dt_bias; let softplus=dt.max(0.0)+(-dt.abs()).exp().ln_1p(); (-a_log.exp()*softplus).exp()
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_gated_norm(out_a:*mut f32,on:i32,gate:*const f32,gn:i32,w:*const f32,wn:i32,dim:i32,eps:f32)->i32{
+    let run=||->Result<Vec<f32>,String>{
+        let mut o=f32_slice(out_a,on)?; let g=f32_slice(gate,gn)?; let wv=f32_slice(w,wn)?;
+        check_f32(&o)?; check_f32(&g)?; check_f32(&wv)?;
+        if dim<=0||o.len()!=g.len()||wv.len()!=o.len()||o.len()%(dim as usize)!=0{return Err("gated_norm dimensions".into());}
+        for (y,&z) in o.iter_mut().zip(g.iter()){ *y*=z*sigmoid_f(z); }
+        let d=dim as usize;
+        for (x,ww) in o.chunks_exact_mut(d).zip(wv.chunks_exact(d)) { rms_inplace(x,ww,eps,0.0); }
+        Ok(o)
+    };
+    match run(){Ok(xs)=>{unsafe{std::ptr::copy_nonoverlapping(xs.as_ptr(),out_a,xs.len());} xs.len() as i32 },Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_delta_product(state:*mut f32,sn:i32,q:*const f32,dk:i32,keys:*mut f32,kn:i32,values:*const f32,vn:i32,decay:f32,betas:*const f32,bn:i32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<(Vec<f32>,Vec<f32>,Vec<f32>),String>{
+        let mut st=f32_slice(state,sn)?; let qq=f32_slice(q,dk)?; let mut kk=f32_slice(keys,kn)?;
+        let vv=f32_slice(values,vn)?; let bb=f32_slice(betas,bn)?;
+        check_f32(&st)?; check_f32(&qq)?; check_f32(&kk)?; check_f32(&vv)?; check_f32(&bb)?;
+        if dk<=0||sn<0||kn<0||(sn as usize)%(dk as usize)!=0{return Err("delta_product state dimensions".into());}
+        let d=dk as usize; let dv=(sn as usize)/d; let steps=(kn as usize)/d;
+        if vn<0||bn<0||(vn as usize)!=steps*dv||(bn as usize)!=steps{return Err("delta_product value dimensions".into());}
+        for x in st.iter_mut(){*x*=decay;}
+        for ((k,v),&blog) in kk.chunks_exact_mut(d).zip(vv.chunks_exact(dv)).zip(bb.iter()){
+            let norm=(dot_f(k,k)+1e-6).sqrt().recip();
+            for x in k.iter_mut(){*x*=norm;}
+            let beta=sigmoid_f(blog);
+            for (row,value) in st.chunks_exact_mut(d).zip(v.iter()){
+                let delta=beta*(value-dot_f(row,k));
+                for (x,&kv) in row.iter_mut().zip(k.iter()){*x+=delta*kv;}
+            }
+        }
+        let scale=((dot_f(&qq,&qq)+1e-6)*d as f32).sqrt().recip();
+        let oo:Vec<f32>=st.chunks_exact(d).map(|row| dot_f(row,&qq)*scale).collect();
+        Ok((st,kk,oo))
+    };
+    match run(){Ok((st,kk,oo))=>{unsafe{std::ptr::copy_nonoverlapping(st.as_ptr(),state,st.len()); std::ptr::copy_nonoverlapping(kk.as_ptr(),keys,kk.len());} write_f32(out,&oo,cap)},Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_kv_attend(keys:*const f32,kn:i32,vals:*const f32,vn:i32,qkv:*const f32,qn:i32,dim:i32,out:*mut f32,cap:i32)->i32{
+    // Stateless single-step: keys/vals are prior cache; qkv = queries ++ [k_new(dim), v_new(dim)].
+    let run=||->Result<Vec<f32>,String>{
+        let mut ks=f32_slice(keys,kn)?; let mut vs=f32_slice(vals,vn)?; let q=f32_slice(qkv,qn)?;
+        check_f32(&ks)?; check_f32(&vs)?; check_f32(&q)?;
+        if dim<=0||qn<2*dim||(qn-2*dim)%dim!=0{return Err("kv attend dimensions".into());}
+        let d=dim as usize; let (queries,kv)=q.split_at(q.len()-2*d);
+        ks.extend_from_slice(&kv[..d]); vs.extend_from_slice(&kv[d..]);
+        if ks.len()%d!=0||vs.len()!=ks.len(){return Err("kv cache dimensions".into());}
+        let scale=(d as f32).sqrt().recip();
+        let mut output=vec![0.0f32;queries.len()];
+        let mut scores=vec![0.0f32;ks.len()/d];
+        for (qchunk,outc) in queries.chunks_exact(d).zip(output.chunks_exact_mut(d)){
+            for (s,key) in scores.iter_mut().zip(ks.chunks_exact(d)){*s=dot_f(qchunk,key)*scale;}
+            let mx=scores.iter().copied().fold(f32::NEG_INFINITY,f32::max);
+            let mut sum=0.0f32; for s in scores.iter_mut(){*s=(*s-mx).exp(); sum+=*s;}
+            for (s,value) in scores.iter().zip(vs.chunks_exact(d)){ for (x,&y) in outc.iter_mut().zip(value.iter()){*x+=(s/sum)*y;} }
+        }
+        Ok(output)
+    };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+
+// ---------- dflash2: cpu_topk + DepthModel (EWLS) + Dinkelbach depth ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_cpu_topk(logits:*const f32,n:i32,k:i32,out_ids:*mut i32,out_vals:*mut f32,cap:i32)->i32{
+    let run=||->Result<(Vec<i32>,Vec<f32>),String>{
+        let l=f32_slice(logits,n)?; check_f32(&l)?;
+        if l.is_empty()||k<=0||cap<k{return Err("non-finite DFlash2 logits".into());}
+        let kk=k as usize; let mut top:Vec<(u32,f32)>=Vec::with_capacity(kk+1);
+        for (id,&val) in l.iter().enumerate(){
+            let id=id as u32;
+            if top.len()<kk||val>top.last().unwrap().1||(val==top.last().unwrap().1&&id<top.last().unwrap().0){
+                let pos=top.partition_point(|&(_,ov)| ov>val||(ov==val&&true));
+                // partition above is by value only for equal handling: recompute with id tiebreak
+                let pos2=top.partition_point(|&(oid,ov)| ov>val||(ov==val&&oid<id));
+                let _=pos; let pos=pos2;
+                if pos<kk{ top.insert(pos,(id,val)); if top.len()>kk{top.pop();} }
+            }
+        }
+        Ok((top.iter().map(|(i,_)| *i as i32).collect(), top.iter().map(|(_,v)| *v).collect()))
+    };
+    match run(){Ok((ids,vs))=>{unsafe{std::ptr::copy_nonoverlapping(ids.as_ptr(),out_ids,ids.len()); std::ptr::copy_nonoverlapping(vs.as_ptr(),out_vals,vs.len());} ids.len() as i32 },Err(e)=>{set_err(&e);-1}}
+}
+struct DepthModel{ v0:f32,v1:f32,s_w:f32,s_j:f32,s_j2:f32,s_y:f32,s_jy:f32,ema_v:[f32;8],seen_v:[f32;8],ema_toks:f32,ema_ms:f32,last_draft_ms:f32 }
+fn depth_new(weight_bits:i32)->DepthModel{
+    let init_draft=match weight_bits{4=>1.05,8=>1.25,_=>1.75};
+    let (v0,v1,w,jm,jv)=(5.3f32,1.08f32,2.0f32,2.0f32,2.0f32);
+    let s_j=w*jm; let s_j2=w*(jm*jm+jv); let s_y=w*(v0+v1*jm); let s_jy=v0*s_j+v1*s_j2;
+    DepthModel{v0,v1,s_w:w,s_j,s_j2,s_y,s_jy,ema_v:[0.0;8],seen_v:[0.0;8],ema_toks:2.3,ema_ms:init_draft+v0+v1*1.8,last_draft_ms:init_draft}
+}
+impl DepthModel{
+    fn verify_cost(&self,j:usize)->f32{
+        let lin=self.v0+self.v1*(j as f32);
+        if j<8&&self.seen_v[j]>0.0{ let a=self.seen_v[j]/(self.seen_v[j]+1.5); a*self.ema_v[j]+(1.0-a)*lin } else { lin }
+    }
+    fn observe(&mut self,verified:usize,accepted:usize,verify_ms:f32){
+        if !verify_ms.is_finite()||verify_ms<=0.1||verify_ms>60.0{return;}
+        let j=verified as f32; let lin=self.v0+self.v1*j;
+        if verify_ms<=(lin*1.75).max(12.0){
+            let d=0.92f32;
+            self.s_w=self.s_w*d+1.0; self.s_j=self.s_j*d+j; self.s_j2=self.s_j2*d+j*j; self.s_y=self.s_y*d+verify_ms; self.s_jy=self.s_jy*d+j*verify_ms;
+            let det=self.s_w*self.s_j2-self.s_j*self.s_j;
+            if det>0.25{
+                let v0=(self.s_j2*self.s_y-self.s_j*self.s_jy)/det; let v1=(self.s_w*self.s_jy-self.s_j*self.s_y)/det;
+                if v0.is_finite()&&v1.is_finite(){ self.v0=v0.clamp(0.5,40.0); self.v1=v1.clamp(0.02,5.0); }
+            }
+            if verified<8{
+                let prev=self.seen_v[verified]; let w_new=prev*0.85+1.0;
+                self.ema_v[verified]=if prev==0.0{verify_ms}else{(self.ema_v[verified]*prev*0.85+verify_ms)/w_new};
+                self.seen_v[verified]=w_new.min(12.0);
+            }
+            let toks=1.0+accepted as f32; let round_ms=self.last_draft_ms+verify_ms;
+            self.ema_toks=0.88*self.ema_toks+0.12*toks; self.ema_ms=0.88*self.ema_ms+0.12*round_ms;
+        }
+    }
+    fn rate(&self)->f32{ (self.ema_toks/self.ema_ms.max(0.5)).clamp(0.02,2.5) }
+    fn choose(&self,probs:&[f32],min_drafts:usize,sharp:f32,draft_ms:f32)->usize{
+        let rate=self.rate(); let min_step=0.25*self.v1;
+        let mut best_j=min_drafts.min(probs.len()); let mut best_val=f32::NEG_INFINITY;
+        let mut cum=1.0f32; let mut expected=1.0f32; let mut cur_v=0.0f32;
+        for j in 0..=probs.len(){
+            let base=self.verify_cost(j); cur_v=if j==0{base}else{base.max(cur_v+min_step)};
+            if j>0{ cum*=probs[j-1].clamp(1e-6,1.0).powf(sharp); expected+=cum; }
+            if j>=min_drafts{ let val=expected-rate*(draft_ms+cur_v); if val>best_val{best_val=val; best_j=j;} }
+        }
+        best_j
+    }
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_depth_new(weight_bits:i32)->*mut c_void{ Box::into_raw(Box::new(depth_new(weight_bits))) as *mut c_void }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_depth_delete(h:*mut c_void){ if !h.is_null(){unsafe{drop(Box::from_raw(h as *mut DepthModel));}} }
+fn depth_mut<'a>(h:*mut c_void)->Result<&'a mut DepthModel,String>{ if h.is_null(){return Err("null DepthModel".into());} Ok(unsafe{&mut *(h as *mut DepthModel)}) }
+fn depth_ref<'a>(h:*mut c_void)->Result<&'a DepthModel,String>{ if h.is_null(){return Err("null DepthModel".into());} Ok(unsafe{&*(h as *mut DepthModel)}) }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_depth_observe(h:*mut c_void,verified:i32,accepted:i32,ms:f32){
+    if let Ok(m)=depth_mut(h){ if verified>=0&&accepted>=0{ m.observe(verified as usize,accepted as usize,ms); } }
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_depth_verify_cost(h:*mut c_void,j:i32)->f32{
+    match depth_ref(h){Ok(m)=>if j>=0{m.verify_cost(j as usize)}else{f32::NAN},Err(_)=>f32::NAN}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_depth_rate(h:*mut c_void)->f32{ depth_ref(h).map(|m| m.rate()).unwrap_or(f32::NAN) }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_depth_state(h:*mut c_void,out:*mut f32,cap:i32)->i32{
+    match depth_ref(h){Ok(m)=>{
+        let mut v=vec![m.v0,m.v1,m.ema_toks,m.ema_ms,m.last_draft_ms,m.s_w,m.s_j,m.s_j2,m.s_y,m.s_jy];
+        v.extend_from_slice(&m.ema_v); v.extend_from_slice(&m.seen_v);
+        write_f32(out,&v,cap)
+    },Err(_)=>-1}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_choose_depth(h:*mut c_void,probs:*const f32,n:i32,min_drafts:i32,sharp:f32,draft_ms:f32)->i32{
+    let run=||->Result<i32,String>{
+        let p=f32_slice(probs,n)?; check_f32(&p)?;
+        if min_drafts<0{return Err("invalid min_drafts".into());}
+        Ok(depth_ref(h)?.choose(&p,min_drafts as usize,sharp,draft_ms) as i32)
+    };
+    match run(){Ok(v)=>v,Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_dflash2_observe_verification(sharp:f32,probs:*const f32,pn:i32,verified:i32,last_proposed:i32,accepted:i32)->f32{
+    let run=||->Result<f32,String>{
+        let p=f32_slice(probs,pn)?; check_f32(&p)?;
+        let m=(verified.max(0) as usize).min(last_proposed.max(0) as usize).min(8).min(p.len());
+        if m==0{return Ok(sharp);}
+        let mut cum=1.0f32; let mut pred=0.0f32;
+        for &pr in &p[..m]{ cum*=pr.clamp(1e-6,1.0).powf(sharp); pred+=cum; }
+        let err=(pred-accepted as f32)/((m as f32)+1.0);
+        Ok((sharp*(0.35*err).exp()).clamp(0.5,2.5))
+    };
+    match run(){Ok(v)=>v,Err(e)=>{set_err(&e);f32::NAN}}
+}
+
+// ---------- vision ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_fnv1a_64(p:*const u8,n:i32)->i64{
+    let b=if n<=0{vec![]}else if p.is_null(){vec![]}else{unsafe{std::slice::from_raw_parts(p,n as usize)}.to_vec()};
+    let mut h:u64=0xcbf29ce484222325;
+    for &x in &b{ h^=x as u64; h=h.wrapping_mul(0x100000001b3); }
+    h as i64
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_decode_base64(s:*const c_char,out:*mut u8,cap:i32)->i32{
+    let run=||->Result<Vec<u8>,String>{
+        let inp=rs(s); let mut o=Vec::with_capacity((inp.len()*3)/4); let mut buf=0u32; let mut bits=0u32;
+        for b in inp.bytes(){
+            let v=match b{ b'A'..=b'Z'=>(b-b'A') as u32, b'a'..=b'z'=>(b-b'a'+26) as u32, b'0'..=b'9'=>(b-b'0'+52) as u32, b'+'|b'-'=>62, b'/'|b'_'=>63, b'='|b' '|b'\n'|b'\r'|b'\t'=>continue, _=>return Err(format!("invalid base64 byte: 0x{b:02x}")) };
+            buf=(buf<<6)|v; bits+=6;
+            if bits>=8{ bits-=8; o.push(((buf>>bits)&0xff) as u8); }
+        }
+        if o.is_empty(){return Err("empty base64 image payload".into());}
+        Ok(o)
+    };
+    match run(){Ok(xs)=>write_bytes(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_smart_resize(height:i32,width:i32,factor:i32,min_px:i32,max_px:i32,out:*mut i32,cap:i32)->i32{
+    let run=||->Result<[i32;2],String>{
+        if height<=0||width<=0||factor<=0{return Err("invalid image or factor dimensions".into());}
+        let (height,width,factor)=(height as u32,width as u32,factor as u32);
+        let hi=height.max(width) as f64; let lo=height.min(width) as f64;
+        if hi/lo>200.0{return Err(format!("image aspect ratio {:.1} exceeds 200:1 limit",hi/lo));}
+        let f=factor as f64; let hf=height as f64; let wf=width as f64;
+        let mut hb=((hf/f).round().max(1.0) as usize)*(factor as usize);
+        let mut wb=((wf/f).round().max(1.0) as usize)*(factor as usize);
+        if hb*wb>max_px as usize{ let beta=((hf*wf)/(max_px as f64)).sqrt(); hb=((hf/beta/f).floor().max(1.0) as usize)*(factor as usize); wb=((wf/beta/f).floor().max(1.0) as usize)*(factor as usize); }
+        else if hb*wb<min_px as usize{ let beta=((min_px as f64)/(hf*wf)).sqrt(); hb=((hf/f*beta).ceil().max(1.0) as usize)*(factor as usize); wb=((wf/f*beta).ceil().max(1.0) as usize)*(factor as usize); }
+        Ok([hb as i32,wb as i32])
+    };
+    match run(){Ok(v)=>write_i32(out,&v,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_mrope_axis_bits(sec:*const i32,sn:i32,interleaved:i32,pairs:i32,out:*mut i64,cap:i32)->i32{
+    let run=||->Result<Vec<i64>,String>{
+        let s=i32_slice(sec,sn)?; if s.len()<3{return Err("mrope section needs 3".into());}
+        let section=[s[0].max(0) as usize,s[1].max(0) as usize,s[2].max(0) as usize];
+        let n=(pairs.max(0) as usize).min(64); let mut axes=[0u8;64];
+        if interleaved!=0{
+            for (dim,offset) in [(1u8,1usize),(2u8,2usize)]{ let end=(section[dim as usize]*3).min(n); let mut idx=offset; while idx<end{axes[idx]=dim; idx+=3;} }
+        } else {
+            let mut off=section[0].min(n);
+            for dim in 1..=2u8{ let end=(off+section[dim as usize]).min(n); for slot in &mut axes[off..end]{*slot=dim;} off=end; }
+        }
+        let (mut lo,mut hi)=(0u64,0u64);
+        for (i,&ax) in axes[..n].iter().enumerate(){ if i<32{lo|=(ax as u64)<<(2*i);}else{hi|=(ax as u64)<<(2*(i-32));} }
+        Ok(vec![lo as i64,hi as i64])
+    };
+    match run(){Ok(xs)=>write_i64(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+
+// ---------- ui (pure layout/math, no Style colors needed for core fns) ----------
+fn visible_len_rust(s:&str)->usize{
+    let mut len=0usize; let mut ch=s.chars().peekable();
+    while let Some(c)=ch.next(){ if c=='\x1b'&&ch.peek()==Some(&'['){ ch.next(); for nc in ch.by_ref(){ if ('@'..='~').contains(&nc){break;} } } else {len+=1;} }
+    len
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_visible_len(s:*const c_char)->i32{ visible_len_rust(&rs(s)) as i32 }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_truncate_ansi(s:*const c_char,max_cols:i32)->*const c_char{
+    let inp=rs(s); let max_cols=max_cols.max(0) as usize;
+    if visible_len_rust(&inp)<=max_cols{return cs(&inp);}
+    if max_cols==0{return cs("");}
+    let mut out=String::with_capacity(inp.len()); let mut vis=0usize; let mut has=false; let mut ch=inp.chars().peekable(); let limit=max_cols.saturating_sub(1);
+    while let Some(c)=ch.next(){
+        if c=='\x1b'&&ch.peek()==Some(&'['){ has=true; out.push(c); if let Some(b)=ch.next(){out.push(b);} for nc in ch.by_ref(){out.push(nc); if ('@'..='~').contains(&nc){break;}} }
+        else { if vis>=limit{out.push('\u{2026}'); break;} out.push(c); vis+=1; }
+    }
+    if has{out.push_str("\x1b[0m");}
+    cs(&out)
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_fit_ansi(s:*const c_char,width:i32)->*const c_char{
+    let inp=rs(s); let w=width.max(0) as usize;
+    // reuse truncate via CStr roundtrip logic inline
+    let t={ let p=nb_inferrax_ui_truncate_ansi(cs(&inp),width as i32); let v=rs(p); if !p.is_null(){unsafe{drop(CString::from_raw(p as *mut c_char));}} v };
+    let vis=visible_len_rust(&t);
+    let mut o=t; if vis<w{o.push_str(&" ".repeat(w-vis));}
+    cs(&o)
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_clock_hms(secs:i64)->*const c_char{
+    let d=secs.rem_euclid(86400); cs(&format!("{:02}:{:02}:{:02}",d/3600,(d%3600)/60,d%60))
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_fmt_uptime(secs:i64)->*const c_char{
+    let s=secs.max(0); cs(&format!("{:02}:{:02}:{:02}",s/3600,(s%3600)/60,s%60))
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_fmt_bytes(bytes:i64)->*const c_char{
+    let b=bytes.max(0) as f64; let gib=b/(1024.0*1024.0*1024.0);
+    if bytes<=0{cs("0 B")}else if gib>=1.0{cs(&format!("{gib:.2} GiB"))}else{cs(&format!("{:.1} MiB",b/(1024.0*1024.0)))}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_fmt_num(n:i64)->*const c_char{
+    let s=n.to_string(); let bytes=s.as_bytes(); let mut out=String::with_capacity(s.len()+s.len()/3);
+    for (i,&b) in bytes.iter().enumerate(){ if i>0&&(bytes.len()-i)%3==0{out.push(',');} out.push(b as char); }
+    cs(&out)
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_compute_tok_s(output_tokens:i32,elapsed_ms:f64,ttft_ms:f64,has_ttft:i32)->f64{
+    if output_tokens<=0||elapsed_ms<=0.0{return 0.0;}
+    let decode_ms=if has_ttft!=0&&output_tokens>1&&elapsed_ms>ttft_ms{elapsed_ms-ttft_ms}else{elapsed_ms};
+    let n=if has_ttft!=0&&output_tokens>1{(output_tokens-1) as f64}else{output_tokens as f64};
+    n/((decode_ms/1000.0).max(1e-6))
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_sparkline_levels(samples:*const f64,n:i32,max_cols:i32,out:*mut i32,cap:i32)->i32{
+    let run=||->Result<Vec<i32>,String>{
+        let v=f64_slice(samples,n)?; if max_cols<=0{return Ok(vec![]);}
+        if v.is_empty(){return Ok(vec![-1;(max_cols as usize).min(16)]);}
+        let slice=if v.len()>max_cols as usize{&v[v.len()-max_cols as usize..]}else{&v[..]};
+        let max_v=slice.iter().copied().filter(|x| x.is_finite()).fold(0.0f64,f64::max).max(1e-6);
+        let mut o=Vec::new();
+        for &x in slice{ let norm=if x.is_finite()&&x>0.0{(x/max_v).clamp(0.0,1.0)}else{0.0}; o.push(((norm*7.0).round() as i32).min(7)); }
+        Ok(o)
+    };
+    match run(){Ok(xs)=>write_i32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_ui_term_size(out:*mut i32,cap:i32)->i32{
+    let cols=std::env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&c| c>=40).unwrap_or(116);
+    let rows=std::env::var("LINES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&r| r>=12).unwrap_or(34);
+    write_i32(out,&[cols as i32,rows as i32],cap)
+}
+
+// ---------- server: memory defaults + stream overlap ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_total_memory_bytes()->i64{
+    if let Ok(s)=std::fs::read_to_string("/proc/meminfo"){
+        for line in s.lines(){ if let Some(rest)=line.strip_prefix("MemTotal:"){ let kb:i64=rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0); return kb*1024; } }
+    }
+    0
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_default_expert_cache_bytes()->i64{
+    let mem=nb_inferrax_total_memory_bytes();
+    if mem>0{
+        let gib=mem>>30;
+        if gib>=60{return 24576<<20;} else if gib>=44{return 16384<<20;} else if gib>=30{return 8192<<20;}
+        else { let capped=((mem as usize)/4)&!((256usize<<20)-1); return capped.clamp(2048<<20,6144<<20) as i64; }
+    }
+    8192<<20
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_suffix_prefix_overlap(hay:*const c_char,needle:*const c_char)->i32{
+    let (h,n)=(rs(hay),rs(needle));
+    let max=h.len().min(n.len().saturating_sub(1)); let mut best=0usize;
+    for len in 1..=max{ let start=h.len()-len; if h.is_char_boundary(start)&&n.is_char_boundary(len)&&&h[start..]==&n[..len]{best=len;} }
+    best as i32
+}
+
+// ---------- experts SLRU (probation/protected, touch/touch_scan semantics on ids+bytes) ----------
+struct SlruEntry{ bytes:usize, segment:u8, delivered:bool }
+struct Slru{ budget:usize, entries:HashMap<i64,SlruEntry>, q0:VecDeque<i64>, q1:VecDeque<i64>, hits:usize, misses:usize, evictions:usize }
+impl Slru{
+    fn new(budget:usize)->Self{ Self{budget,entries:HashMap::new(),q0:VecDeque::new(),q1:VecDeque::new(),hits:0,misses:0,evictions:0} }
+    fn qbytes(&self,q:&VecDeque<i64>)->usize{ q.iter().map(|id| self.entries.get(id).map(|e| e.bytes).unwrap_or(0)).sum() }
+    fn unlink(&mut self,id:i64){ let seg=self.entries.get(&id).map(|e| e.segment).unwrap_or(0); let q=if seg==1{&mut self.q1}else{&mut self.q0}; if let Some(p)=q.iter().position(|x| *x==id){q.remove(p);} }
+    fn append(&mut self,id:i64){ let seg=self.entries.get(&id).map(|e| e.segment).unwrap_or(0); if seg==1{self.q1.push_back(id);}else{self.q0.push_back(id);} }
+    fn insert(&mut self,id:i64,bytes:usize){
+        if bytes==0||bytes>self.budget{ self.misses+=1; return; }
+        if self.entries.contains_key(&id){return;}
+        self.misses+=1;
+        // evict probation head first, then protected head (upstream schedule loop)
+        while self.qbytes(&self.q0)+self.qbytes(&self.q1)+bytes>self.budget{
+            let victim=if !self.q0.is_empty(){self.q0.pop_front()}else{self.q1.pop_front()};
+            match victim{ Some(v)=>{self.entries.remove(&v); self.evictions+=1;}, None=>break }
+        }
+        if self.qbytes(&self.q0)+self.qbytes(&self.q1)+bytes>self.budget{ return; }
+        self.entries.insert(id,SlruEntry{bytes,segment:0,delivered:false});
+        self.append(id);
+    }
+    fn touch(&mut self,id:i64){
+        let Some(e)=self.entries.get(&id) else {return;};
+        let (delivered,segment)=(e.delivered,e.segment);
+        if delivered&&segment==1{ self.hits+=1; self.unlink(id); self.append(id); return; }
+        self.unlink(id);
+        let promote=self.entries.get(&id).map(|x| x.delivered).unwrap_or(false);
+        if promote{ self.hits+=1; if let Some(x)=self.entries.get_mut(&id){x.segment=1;} }
+        if let Some(x)=self.entries.get_mut(&id){x.delivered=true;}
+        self.append(id);
+        let target=self.budget-self.budget/4;
+        while self.qbytes(&self.q1)>target&&self.q1.len()>1{
+            if let Some(demoted)=self.q1.pop_front(){ if let Some(x)=self.entries.get_mut(&demoted){x.segment=0;} self.append(demoted); } else {break;}
+        }
+    }
+    fn touch_scan(&mut self,id:i64){
+        let Some(e)=self.entries.get(&id) else {return;};
+        if e.delivered{self.hits+=1;}
+        let (segment,bytes)=(e.segment,e.bytes);
+        if segment==1{ if let Some(x)=self.entries.get_mut(&id){x.delivered=true;} self.unlink(id); self.append(id); return; }
+        let target=self.budget-self.budget/4;
+        self.unlink(id);
+        let promote=(self.qbytes(&self.q1)+bytes<=target);
+        if let Some(x)=self.entries.get_mut(&id){ x.delivered=true; if promote{x.segment=1;} }
+        self.append(id);
+    }
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_slru_new(budget:i64)->*mut c_void{ Box::into_raw(Box::new(Slru::new(budget.max(0) as usize))) as *mut c_void }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_slru_delete(h:*mut c_void){ if !h.is_null(){unsafe{drop(Box::from_raw(h as *mut Slru));}} }
+fn slru_mut<'a>(h:*mut c_void)->Result<&'a mut Slru,String>{ if h.is_null(){return Err("null Slru".into());} Ok(unsafe{&mut *(h as *mut Slru)}) }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_slru_insert(h:*mut c_void,id:i64,bytes:i64){ if let Ok(s)=slru_mut(h){ s.insert(id,bytes.max(0) as usize); } }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_slru_touch(h:*mut c_void,id:i64){ if let Ok(s)=slru_mut(h){ s.touch(id); } }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_slru_touch_scan(h:*mut c_void,id:i64){ if let Ok(s)=slru_mut(h){ s.touch_scan(id); } }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_slru_contains(h:*mut c_void,id:i64)->i32{ if h.is_null(){-1}else if unsafe{&*(h as *mut Slru)}.entries.contains_key(&id){1}else{0} }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_slru_stats_json(h:*mut c_void)->*const c_char{
+    if h.is_null(){return cs("{}");}
+    let s=unsafe{&*(h as *mut Slru)};
+    cs(&serde_json::json!({"hits":s.hits,"misses":s.misses,"evictions":s.evictions,"resident_bytes":s.qbytes(&s.q0)+s.qbytes(&s.q1),"probation_bytes":s.qbytes(&s.q0),"protected_bytes":s.qbytes(&s.q1),"entries":s.entries.len(),"max_resident_experts":512}).to_string())
+}
+
+// ---------- surgecore: group cdiv/kind, varint zigzag, deterministic page-key chain (SplitMix64-derived, documented divergence from RandomState) ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_surgecore_cdiv(a:i64,b:i64)->i64{ if b==0{0}else{(a+b-1).div_euclid(b)} }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_surgecore_kind_from_code(code:i32,window:i64)->i64{
+    // returns packed: 0=full,1=sliding,2=chunked, -1 invalid; window echoed via second fn
+    match code{0=>0,1=>1,2=>2,_=>-1}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_surgecore_pages_per_shard(num_pages:i32,dp:i32,out:*mut i32,cap:i32)->i32{
+    let dp=if dp==0{1}else{dp};
+    if dp<=1||num_pages<=0||num_pages%dp!=0{ return write_i32(out,&[-1],cap); }
+    write_i32(out,&[num_pages/dp],cap)
+}
+fn put_varint(out:&mut Vec<u8>,v:i64){ let mut z=((v<<1)^(v>>63)) as u64; loop{ let b=(z&0x7f) as u8; z>>=7; if z!=0{out.push(b|0x80);}else{out.push(b); break;} } }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_surgecore_put_varint(v:i64,out:*mut u8,cap:i32)->i32{
+    let mut buf=Vec::new(); put_varint(&mut buf,v); write_bytes(out,&buf,cap)
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_varint_len(v:i64)->i32{ let mut buf=Vec::new(); put_varint(&mut buf,v); buf.len() as i32 }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_surgecore_next_i64(bytes:*const u8,n:i32,pos:i32,out:*mut i64)->i32{
+    // returns new pos or -1 on error; out[0]=value
+    let run=||->Result<(i64,i32),String>{
+        let b=if n<=0{vec![]}else if bytes.is_null(){return Err("null bytes".into());}else{unsafe{std::slice::from_raw_parts(bytes,n as usize)}.to_vec()};
+        let mut p=pos.max(0) as usize; let mut z:u64=0; let mut shift=0u32;
+        loop{
+            let byte=*b.get(p).ok_or("truncated varint stream")?; p+=1;
+            if shift>=64{return Err("varint too long".into());}
+            z|=((byte&0x7f) as u64)<<shift;
+            if byte&0x80==0{ let v=(z>>1) as i64 ^ -((z&1) as i64); return Ok((v,p as i32)); }
+            shift+=7;
+        }
+    };
+    match run(){Ok((v,np))=>{ if !out.is_null(){unsafe{*out=v;}} np },Err(e)=>{set_err(&e);-1}}
+}
+fn splitmix64(mut x:u64)->u64{ x=x.wrapping_add(0x9e3779b97f4a7c15); let mut z=x; z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9); z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb); z^(z>>31) }
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_surgecore_page_key(parent_lo:i64,parent_hi:i64,tokens:*const i32,tn:i32,extra_lo:i64,extra_hi:i64,out:*mut i64,cap:i32)->i32{
+    let run=||->Result<Vec<i64>,String>{
+        let t=i32_slice(tokens,tn)?;
+        let mut lo=splitmix64((parent_lo as u64)^0xa24baed4963ee407);
+        let mut hi=splitmix64((parent_hi as u64)^0x9fb21c651e98df25);
+        lo=splitmix64(lo^(extra_lo as u64)); hi=splitmix64(hi^(extra_hi as u64));
+        lo=splitmix64(lo^(t.len() as u64)); hi=splitmix64(hi^(t.len() as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        for &tok in &t{ lo=splitmix64(lo^(tok as u32 as u64)); hi=splitmix64(hi^(tok as i64 as u64)); }
+        if lo==0&&hi==0{lo=1;}
+        Ok(vec![lo as i64,hi as i64])
+    };
+    match run(){Ok(v)=>write_i64(out,&v,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_surgecore_chain(tokens:*const i32,tn:i32,page_size:i32,extra_lo:i64,extra_hi:i64,out:*mut i64,cap:i32)->i32{
+    let run=||->Result<Vec<i64>,String>{
+        let t=i32_slice(tokens,tn)?; if page_size<=0{return Ok(vec![]);}
+        let ps=page_size as usize; let mut o=Vec::new(); let (mut plo,mut phi)=(0i64,0i64);
+        for page in t.chunks_exact(ps){
+            let mut lo=splitmix64((plo as u64)^0xa24baed4963ee407);
+            let mut hi=splitmix64((phi as u64)^0x9fb21c651e98df25);
+            lo=splitmix64(lo^(extra_lo as u64)); hi=splitmix64(hi^(extra_hi as u64));
+            lo=splitmix64(lo^(page.len() as u64)); hi=splitmix64(hi^(page.len() as u64).wrapping_mul(0x9e3779b97f4a7c15));
+            for &tok in page{ lo=splitmix64(lo^(tok as u32 as u64)); hi=splitmix64(hi^(tok as i64 as u64)); }
+            if lo==0&&hi==0{lo=1;}
+            o.push(lo as i64); o.push(hi as i64); plo=lo as i64; phi=hi as i64;
+        }
+        Ok(o)
+    };
+    match run(){Ok(v)=>write_i64(out,&v,cap),Err(e)=>{set_err(&e);-1}}
+}
+
+// ---------- constants ----------
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prefill_max_slots()->i32{8192}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prefill_outer_max()->i32{24576}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_batch_tokens()->i32{16}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_prefill_outer_max()->i32{4608}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_m5_prefill_max_slots()->i32{8192}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen4_batch_tokens()->i32{8}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen4_batch_rows()->i32{16}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_max_routed_rows()->i32{16}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_max_resident_experts()->i32{512}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_max_image_file_bytes()->i64{32<<20}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_default_max_pixels_cap()->i32{4194304}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_record_version()->i32{5}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_record_min_version()->i32{4}

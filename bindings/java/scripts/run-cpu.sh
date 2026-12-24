@@ -7,5 +7,6 @@ $J Ex1QuantOlympics
 $J Ex2MoeSlruCheckpoint /home/muller/models/Qwen3-0.6B
 $J Ex3ContinuousBatchScheduler
 $J ParityStress 50000
+$J FullModuleParity
 $J TensorInteropExample
 echo ALL_CPU_PASS

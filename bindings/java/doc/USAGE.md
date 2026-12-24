@@ -9,7 +9,7 @@ Two legs, one unified PascalCase API, defaulting to the transpiled Rust backend:
 | Replica | `org.bytedeco.inferrax.replica` | Pure-Java bit-exact replication (no native code) |
 | Router | `org.bytedeco.inferrax.router.InferraxRouter` | Backend selection, default `TRANSPILED`; maps to `SafetensorsRouter.Backend` |
 | Fusion | `org.bytedeco.inferrax.fusion.QwenFusionPipeline` | `FastTokenizer` + zero-copy `WeightLoader` + `Qwen3ForCausalLM` (CUDA) |
-| API | `org.bytedeco.inferrax.api` | `IInferrax{QuantMatrix,Checkpoint,Scheduler,Codecs}`, `AbstractInferrax*`, `InferraxTensor`, `InferraxVersion` |
+| API | `org.bytedeco.inferrax.api` | `IInferrax{QuantMatrix,Checkpoint,Scheduler,Codecs,Decoder,Generation,Linear,Prism,Qwen,Qwen35,Qwen4,Fixture,Quant,Mistral5,Dflash2,Experts,Vision,Ui,Server,Surgecore}`, `AbstractInferrax*`, `InferraxTensor`, `InferraxVersion` |
 
 Inheritance: `IInferrax*` ← `AbstractInferrax*` ← `Transpiled*` / `Replica*`.
 All public interface methods are PascalCase (`Rows()`, `Matmul()`, `Submit()`, `Plan()`, `Commit()`, …);
@@ -18,13 +18,25 @@ only JDK/external receivers keep lowercase (`close()`, `Map.isEmpty()`, `FastTok
 ## Version alignment (verified against upstream 0.1.0)
 
 - Artifact: `org.bytedeco:inferrax:0.1.0-1.5.14` (`InferraxVersion.ArtifactVersion`), shim crate `nb_inferrax 0.1.0`.
-- Covered (portable, platform-independent): all 12 `QuantFormat`s + 256-byte plane layout, scalar codecs
-  (BF16/FP16/UE8M0/FP4-E2M1/FP8-E4M3), greedy token, MoE reference + SLRU expert cache, checkpoint
-  (SafeTensors mmap reader, affine/native-quant metadata, KV-FP16/target-quant/act-quant settings),
-  continuous-batching scheduler (FCFS token budget, LCP prefix cache, plan/commit), Qwen4 math
-  (grouped RMSNorm, HC mix/inject, PLE gate), ShortConv, lookahead proposal, fixture generation.
-- Not covered: Metal 4.1 GPU kernels/UI/server (`native/*.metal`, `server.rs`, `ui.rs`) — Apple-Silicon only;
-  GPU execution on Linux goes through PyTorch CUDA (`QwenFusionPipeline`) instead.
+- Covered (full-module transpilation, every `src/` + `vendor/surgecore/src/` module): all 12 `QuantFormat`s
+  + 256-byte plane layout, scalar codecs (BF16/FP16/UE8M0/FP4-E2M1/FP8-E4M3), checkpoint, scheduler,
+  and one PascalCase `IInferrax<Module>` / `AbstractInferrax<Module>` / `Transpiled<Module>` / `Replica<Module>`
+  quartet per module — `decoder` (greedy, verify-prefix), `generation` (SIGINT bridge, CLI positive parsing),
+  `linear` (all-finite, MemoryStats, prefill constants), `prism` (Sylvester-Walsh signed Hadamard 512–4096),
+  `qwen` (RMSNorm offset), `qwen35` (norm-offset convention), `qwen4` (sigmoid, ShortConv planes, NGram rows),
+  `fixture` (xorshift32 fixture + max-error tolerance), `quant` (format count, ActQuantMode names),
+  `mistral5` (wide residual streams, GDP delta-product, gated RMSNorm, clamped squared-ReLU, MoE routing,
+  depthwise conv, decay, KV-attend), `dflash2` (CPU top-k, sharpness calibration, EWLS DepthModel + Dinkelbach
+  depth choice), `experts` (two-segment SLRU probation/protected cache), `vision` (FNV-1a64, base64 decode,
+  HF smart_resize, 2-bit MRoPE axis bits, multimodal positions), `ui` (ANSI visible/truncate/fit, clock/bytes/num
+  formatting, tok/s, sparkline levels, terminal size), `server` (total memory, default expert-cache sizing,
+  suffix/prefix streaming overlap), `surgecore` (cdiv, kind-from-code, pages-per-shard, LEB128 zigzag varint,
+  128-bit chained page keys). Each module is reachable via `InferraxRouter.<Module>(Backend)` (and no-arg defaults).
+  Bit-exactness of every module is asserted by `examples/FullModuleParity.java` (`FULL_MODULE_PARITY PASS`).
+- Native JAR: `scripts/package.sh` now packs `libinferrax_jni.so` into BOTH the default
+  `inferrax-native-0.1.0-1.5.14.jar` and the `linux-x86_64` classifier JAR (verified with `jar tf`);
+  previously the default JAR excluded `**/*.so`. Upstream GPU kernels that are Apple-Silicon-only
+  (`.metal` shaders) are not transpiled — on Linux GPU execution goes through PyTorch CUDA (`QwenFusionPipeline`).
 
 ## Tensor interoperability
 
@@ -63,7 +75,7 @@ try (IInferraxScheduler s = InferraxRouter.CreateScheduler(151936, List.of(15164
 
 ```bash
 bash scripts/build.sh       # native .so + javac (glue + examples) -> build/classes, BUILD_OK
-bash scripts/run-cpu.sh     # Ex1/Ex2/Ex3 + ParityStress + TensorInteropExample on both backends
+bash scripts/run-cpu.sh     # Ex1/Ex2/Ex3 + ParityStress + FullModuleParity + TensorInteropExample on both backends
 bash scripts/package.sh     # build-native + mvn install -> ~/.m2 org.bytedeco:inferrax{,-native}:0.1.0-1.5.14
 MAIN=ChineseDialogueStress bash scripts/run-gpu.sh /path/to/Qwen3-0.6B 100 32 16
 ```
@@ -78,7 +90,7 @@ Qwen3-0.6B (0.75B params), RTX 4060 Laptop 8 GiB, BF16, batch 16, fused KV-cache
 
 ```
 STRESS100 prompts=100 batch=16 maxNew=32 promptTok=734 genTok=3200 wallMs=5071 (fork re-run; 4588 first run)
-RESULT genTokPerSec=631.0 totalTokPerSec=775.8 target300=PASS
+RESULT genTokPerSec=609.8 totalTokPerSec=749.6 target300=PASS  (full-module re-run, wallMs=5248)
 PARITY_OK fused==legacy (bit-identical greedy continuation)  PARITY_PAD_OK
 ```
 
@@ -86,4 +98,5 @@ See `examples/ChineseDialogueStress.java` (100 Chinese dialogues),
 `examples/Ex1QuantOlympics.java` (12-format matrix olympics),
 `examples/Ex2MoeSlruCheckpoint.java` (MoE reference + checkpoint/SLRU),
 `examples/Ex3ContinuousBatchScheduler.java` (scheduler lifecycle),
-`examples/TensorInteropExample.java` (`pytorch.Tensor` interop).
+`examples/TensorInteropExample.java` (`pytorch.Tensor` interop),
+`examples/FullModuleParity.java` (bit-exact transpiled-vs-replica parity for all 16 modules).

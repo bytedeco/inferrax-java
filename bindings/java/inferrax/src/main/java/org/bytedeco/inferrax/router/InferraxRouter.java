@@ -58,4 +58,38 @@ public final class InferraxRouter {
  public static IInferraxScheduler CreateScheduler(int vocab,List<Integer> stop,long ctx,int maxSeq,int budget,int cap,Backend be){
    if(IsReplica(be)) return ReplicaScheduler.Create(vocab,stop,ctx,maxSeq,budget,cap);
    return TranspiledScheduler.Create(vocab,stop,ctx,maxSeq,budget,cap); }
+
+ // ---- full-module routes (round 2): decoder/generation/linear/prism/qwen/qwen35/qwen4/fixture/quant/mistral5/dflash2/experts/vision/ui/server/surgecore ----
+ public static IInferraxDecoder Decoder(Backend be){return IsReplica(be)?new ReplicaDecoder():new TranspiledDecoder();}
+ public static IInferraxGeneration Generation(Backend be){return IsReplica(be)?new ReplicaGeneration():new TranspiledGeneration();}
+ public static IInferraxLinear Linear(Backend be){return IsReplica(be)?new ReplicaLinear():new TranspiledLinear();}
+ public static IInferraxPrism Prism(Backend be){return IsReplica(be)?new ReplicaPrism():new TranspiledPrism();}
+ public static IInferraxQwen Qwen(Backend be){return IsReplica(be)?new ReplicaQwen():new TranspiledQwen();}
+ public static IInferraxQwen35 Qwen35(Backend be){return IsReplica(be)?new ReplicaQwen35():new TranspiledQwen35();}
+ public static IInferraxQwen4 Qwen4(Backend be){return IsReplica(be)?new ReplicaQwen4():new TranspiledQwen4();}
+ public static IInferraxFixture FixtureModule(Backend be){return IsReplica(be)?new ReplicaFixture():new TranspiledFixture();}
+ public static IInferraxQuant Quant(Backend be){return IsReplica(be)?new ReplicaQuant():new TranspiledQuant();}
+ public static IInferraxMistral5 Mistral5(Backend be){return IsReplica(be)?new ReplicaMistral5():new TranspiledMistral5();}
+ public static IInferraxDflash2 Dflash2(Backend be){return IsReplica(be)?new ReplicaDflash2():new TranspiledDflash2();}
+ public static IInferraxExperts Experts(Backend be){return IsReplica(be)?new ReplicaExperts():new TranspiledExperts();}
+ public static IInferraxVision Vision(Backend be){return IsReplica(be)?new ReplicaVision():new TranspiledVision();}
+ public static IInferraxUi Ui(Backend be){return IsReplica(be)?new ReplicaUi():new TranspiledUi();}
+ public static IInferraxServer Server(Backend be){return IsReplica(be)?new ReplicaServer():new TranspiledServer();}
+ public static IInferraxSurgecore Surgecore(Backend be){return IsReplica(be)?new ReplicaSurgecore():new TranspiledSurgecore();}
+ public static IInferraxDecoder Decoder(){return Decoder(DEFAULT);}
+ public static IInferraxGeneration Generation(){return Generation(DEFAULT);}
+ public static IInferraxLinear Linear(){return Linear(DEFAULT);}
+ public static IInferraxPrism Prism(){return Prism(DEFAULT);}
+ public static IInferraxQwen Qwen(){return Qwen(DEFAULT);}
+ public static IInferraxQwen35 Qwen35(){return Qwen35(DEFAULT);}
+ public static IInferraxQwen4 Qwen4(){return Qwen4(DEFAULT);}
+ public static IInferraxFixture FixtureModule(){return FixtureModule(DEFAULT);}
+ public static IInferraxQuant Quant(){return Quant(DEFAULT);}
+ public static IInferraxMistral5 Mistral5(){return Mistral5(DEFAULT);}
+ public static IInferraxDflash2 Dflash2(){return Dflash2(DEFAULT);}
+ public static IInferraxExperts Experts(){return Experts(DEFAULT);}
+ public static IInferraxVision Vision(){return Vision(DEFAULT);}
+ public static IInferraxUi Ui(){return Ui(DEFAULT);}
+ public static IInferraxServer Server(){return Server(DEFAULT);}
+ public static IInferraxSurgecore Surgecore(){return Surgecore(DEFAULT);}
 }

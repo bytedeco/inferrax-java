@@ -9,7 +9,7 @@
   </properties>
   <build><plugins>
     <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId><version>3.4.1</version><executions>
-      <execution><id>default-jar</id><configuration><excludes><exclude>**/*.${inferrax.native.extension}</exclude></excludes><archive><manifestEntries><Implementation-Title>inferrax-native</Implementation-Title><Implementation-Version>${project.version}</Implementation-Version></manifestEntries></archive></configuration></execution>
+      <execution><id>default-jar</id><configuration><!-- default jar ALSO carries the .so (user requirement: native jar must contain libinferrax_jni.so) --><archive><manifestEntries><Implementation-Title>inferrax-native</Implementation-Title><Implementation-Version>${project.version}</Implementation-Version></manifestEntries></archive></configuration></execution>
       <execution><id>native-jar</id><phase>package</phase><goals><goal>jar</goal></goals><configuration><classifier>${inferrax.platform}</classifier><includes><include>**/*.${inferrax.native.extension}</include></includes></configuration></execution>
     </executions></plugin>
   </plugins></build>
