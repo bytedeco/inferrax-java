@@ -152,11 +152,110 @@ public class FullModuleParity {
   eqArr("surge.chain",scT.Chain(toks,16,3,4),scR.Chain(toks,16,3,4));
   eq("surge.ver",scT.RecordVersion(),scR.RecordVersion()); eq("surge.minver",scT.RecordMinVersion(),scR.RecordMinVersion());
 
+
+  // ---- round3 submodules: linear/{attention,prefix,prefill,swiglu} qwen{/,mlp,resident} qwen4/{math,prefill} scheduler{/,lookahead} ----
+  {
+   var layT=linT; var layR=linR;
+   var l1=layT.LayoutChecked(32,8,0,8L*32*4,0,0,0,0); var l2=layR.LayoutChecked(32,8,0,8L*32*4,0,0,0,0);
+   eq("linear.layout.cols",l1.Cols,l2.Cols); eq("linear.layout.ws",l1.WeightStride,l2.WeightStride); eq("linear.layout.fmt",l1.Format,l2.Format);
+   var la1=layT.LayoutChecked(32,2,1,32,4,32,4,4); var la2=layR.LayoutChecked(32,2,1,32,4,32,4,4);
+   eq("linear.layout.aff.ws",la1.WeightStride,la2.WeightStride); eq("linear.layout.aff.ps",la1.ParamStride,la2.ParamStride); eq("linear.layout.aff.bits",la1.Bits,la2.Bits);
+   // attention State validate: conv=1 dims nk=2 heads=4 dk=8 dv=8 -> expected (2*2*8+4*8)*1+2*4+8=80
+   var sh=new org.bytedeco.inferrax.structs.linear.attention.Shape(2,4,8,8,1,1,4,0,1e-6f,10000f,0f,0);
+   var qs=new org.bytedeco.inferrax.structs.linear.attention.QsaShape(0,0,0,0);
+   float[] wts=new float[80]; Arrays.fill(wts,0.01f);
+   layT.StateValidate(sh,qs,wts); layR.StateValidate(sh,qs,wts);
+   try{ layT.StateValidate(sh,qs,new float[79]); throw new AssertionError("state len"); }catch(IllegalArgumentException|IllegalStateException e){}
+   try{ layR.StateValidate(sh,qs,new float[79]); throw new AssertionError("state lenR"); }catch(IllegalArgumentException e){}
+   // swiglu
+   float[] gateM={1,0,0,1, 1,1,0,0}; float[] upM={0,1,1,0, 0,0,1,1}; float[] downM={1,0,0,0, 0,1,0,0, 1,1,0,0};
+   float[] xin={1f,2f};
+   closeArr("swiglu.out",layT.SwigluCpu(gateM,2,4,upM,downM,3,xin),layR.SwigluCpu(gateM,2,4,upM,downM,3,xin));
+   layT.SwigluValidate(100); layR.SwigluValidate(100);
+   // prefix delta log
+   eq("prefix.bytes",layT.DeltaLogBytes(2,64,4,64,3),layR.DeltaLogBytes(2,64,4,64,3));
+   eq("prefix.fits",layT.DeltaRecordFits(100000,0,2,64,4,64,3),layR.DeltaRecordFits(100000,0,2,64,4,64,3));
+   eq("prefix.nofit",layT.DeltaRecordFits(10,0,2,64,4,64,3),layR.DeltaRecordFits(10,0,2,64,4,64,3));
+   // prefill slots: experts 2, offsets buckets
+   int[] ptoks={0,1,2,3}; int[] pranks={0,0,0,1}; float[] pwts={0.5f,0.4f,0.3f,0.2f}; int[] poff={0,2,4};
+   var paT=layT.PrefillAssignSlots(ptoks,pranks,pwts,poff,2,4); var paR=layR.PrefillAssignSlots(ptoks,pranks,pwts,poff,2,4);
+   eqArr("prefill.slots",paT.TokSlots(),paR.TokSlots()); eqArr("prefill.stok",paT.SortedTok(),paR.SortedTok()); eq("prefill.tiles",paT.Tiles().length,paR.Tiles().length);
+   eqArr("prefill.group",layT.PrefillGroupPlan(64,128,0,1<<26,100,16),layR.PrefillGroupPlan(64,128,0,1<<26,100,16));
+   eqArr("prefill.slabs",layT.PrefillOuterSlabs(50000),layR.PrefillOuterSlabs(50000));
+   eq("prefill.capwin",layT.PrefillCaptureWindow(5000,4),layR.PrefillCaptureWindow(5000,4));
+   eq("prefill.capslot",layT.PrefillCaptureSlot(new int[]{3,7},8),layR.PrefillCaptureSlot(new int[]{3,7},8));
+  }
+  {
+   var qwT=qT; var qwR=qR;
+   // convolve channels=2 kernel=3
+   float[] cw={0.1f,0.2f,0.3f, 0.4f,0.5f,0.6f};
+   var cvT=qwT.Convolve(new float[]{1f,2f},cw,3,new float[0]); var cvR=qwR.Convolve(new float[]{1f,2f},cw,3,new float[0]);
+   closeArr("qwen.conv.x",cvT.X(),cvR.X()); closeArr("qwen.conv.h",cvT.History(),cvR.History());
+   var dsT=qwT.DeltaStep(new float[]{0.1f,0.2f,0.3f,0.4f},new float[]{1f,0f},new float[]{0f,1f},new float[]{1f,2f},0.9f,0.5f);
+   var dsR=qwR.DeltaStep(new float[]{0.1f,0.2f,0.3f,0.4f},new float[]{1f,0f},new float[]{0f,1f},new float[]{1f,2f},0.9f,0.5f);
+   closeArr("qwen.delta.mem",dsT.Memory(),dsR.Memory()); closeArr("qwen.delta.v",dsT.V(),dsR.V());
+   closeArr("qwen.rotate",qwT.Rotate(new float[]{1,2,3,4,5,6},4,10000f,3),qwR.Rotate(new float[]{1,2,3,4,5,6},4,10000f,3));
+   closeArr("qwen.softmax",qwT.SoftmaxVec(new float[]{1f,2f,3f}),qwR.SoftmaxVec(new float[]{1f,2f,3f}));
+   // split_next nk=1 nv=2 dk=2 dv=2 group=2 vg=4 packed len=2*(2+8)=20? 2*(nk*dk+nv*dv)=2*(2+4)=12 per Rust width; chunk 2*(dk+vg)=12
+   float[] packed=new float[12]; for(int i=0;i<12;i++)packed[i]=i+1;
+   float[] ba={10,20,30,40};
+   var spT=qwT.SplitNext(packed,ba,1,2,2,2); var spR=qwR.SplitNext(packed,ba,1,2,2,2);
+   closeArr("qwen.split.qkv",spT.Qkv(),spR.Qkv()); closeArr("qwen.split.z",spT.Z(),spR.Z()); closeArr("qwen.split.b",spT.B(),spR.B()); closeArr("qwen.split.a",spT.A(),spR.A());
+   eq("qwen.islin1",qwT.IsLinear(false,null,0,0)?1:0,qwR.IsLinear(false,null,0,0)?1:0);
+   eq("qwen.islin3",qwT.IsLinear(false,null,3,0)?1:0,qwR.IsLinear(false,null,3,0)?1:0);
+   eq("qwen.islin.full",qwT.IsLinear(true,"full_attention",0,0)?1:0,qwR.IsLinear(true,"full_attention",0,0)?1:0);
+   eq("qwen.res.span",qwT.ResidentSpan(1<<20,4096),qwR.ResidentSpan(1<<20,4096));
+   eq("qwen.res.elig",qwT.ResidentLinearEligible("qwen4_moe_text",1024,8,64,64,4,false)?1:0,qwR.ResidentLinearEligible("qwen4_moe_text",1024,8,64,64,4,false)?1:0);
+   qwT.ValidateDeltaDims(2,4,64,64); qwR.ValidateDeltaDims(2,4,64,64);
+   // mlp next_routes + complete_triples
+   int[] rids={5,3,5, 7,3}; float[] rw={0.9f,0.1f,0.2f, 0.8f,0.3f}; int[] rlens={3,2}; int[] rcurs={0,0};
+   var nrT=qwT.NextRoutes(rids,rw,rlens,rcurs); var nrR=qwR.NextRoutes(rids,rw,rlens,rcurs);
+   eq("mlp.routes.len",nrT.Assignments().size(),nrR.Assignments().size());
+   for(int i=0;i<nrT.Assignments().size();i++){ eq("mlp.route.e",nrT.Assignments().get(i).Expert(),nrR.Assignments().get(i).Expert()); eq("mlp.route.r",nrT.Assignments().get(i).Row(),nrR.Assignments().get(i).Row()); close("mlp.route.w",nrT.Assignments().get(i).Weight(),nrR.Assignments().get(i).Weight()); }
+   eqArr("mlp.cursors",nrT.Cursors(),nrR.Cursors());
+   int[] pl1={1,1,1, 1,0,1, 0,0,0}; int[] pl2=pl1.clone();
+   eq("mlp.triples",qwT.CompleteTriples(pl1),qwR.CompleteTriples(pl2)); eqArr("mlp.planes",pl1,pl2);
+  }
+  {
+   // qwen4 ShortConv/NGrams structs
+   var sconvT=q4T.NewShortConv(new float[]{1f,2f,3f,4f,5f,6f},3,1); var sconvR=q4R.NewShortConv(new float[]{1f,2f,3f,4f,5f,6f},3,1);
+   q4T.ShortconvBeginWindow(sconvT,2); q4R.ShortconvBeginWindow(sconvR,2);
+   for(float[] inp:new float[][]{{1f,10f},{2f,20f},{3f,30f}}){
+     closeArr("qwen4.sc.push",q4T.ShortconvPush(sconvT,inp),q4R.ShortconvPush(sconvR,inp));
+   }
+   q4T.ShortconvFinishWindow(sconvT,1); q4R.ShortconvFinishWindow(sconvR,1);
+   eq("qwen4.sc.histlen",sconvT.History.length,sconvR.History.length);
+   var ngT=q4T.NewNGrams(151936,151643,2,new long[]{1000003L,104729L},new long[]{1000,1000},new long[]{0,1000});
+   var ngR=q4R.NewNGrams(151936,151643,2,new long[]{1000003L,104729L},new long[]{1000,1000},new long[]{0,1000});
+   eq("qwen4.ng.total",q4T.NGramsTotalRows(ngT),q4R.NGramsTotalRows(ngR));
+   eqArr("qwen4.ng.rows1",q4T.NGramsRows(ngT,42),q4R.NGramsRows(ngR,42));
+   eqArr("qwen4.ng.prev",ngT.Previous,ngR.Previous);
+   eqArr("qwen4.ng.rows2",q4T.NGramsRows(ngT,7),q4R.NGramsRows(ngR,7));
+  }
+  {
+   // scheduler submodules (instance methods need live scheduler)
+   try(var sT2=InferraxRouter.CreateScheduler(1000,List.of(999),4096,4,4096,16,InferraxRouter.Backend.TRANSPILED);
+       var sR2=InferraxRouter.CreateScheduler(1000,List.of(999),4096,4,4096,16,InferraxRouter.Backend.REPLICA)){
+    eq("sched.lcp",sT2.MultimodalLcp(new int[]{1,2,3,4},new long[]{},new int[]{1,2,9},new long[]{}),sR2.MultimodalLcp(new int[]{1,2,3,4},new long[]{},new int[]{1,2,9},new long[]{}));
+    eq("sched.lcp.mm",sT2.MultimodalLcp(new int[]{1,2,3,4},new long[]{1,2,77},new int[]{1,2,3,4},new long[]{1,2,77}),sR2.MultimodalLcp(new int[]{1,2,3,4},new long[]{1,2,77},new int[]{1,2,3,4},new long[]{1,2,77}));
+    eqArr("sched.trim",sT2.TrimSnapshots(new long[]{0,100,200,300,400},3),sR2.TrimSnapshots(new long[]{0,100,200,300,400},3));
+    eqArr("sched.trim1",sT2.TrimSnapshots(new long[]{0,100,200},1),sR2.TrimSnapshots(new long[]{0,100,200},1));
+    eqArr("sched.ckpt",sT2.SelectPrefillCheckpoints(new long[]{100,500,900,2000},0,3000),sR2.SelectPrefillCheckpoints(new long[]{100,500,900,2000},0,3000));
+    sT2.ValidateOptions(4,4096,2,true,8); sR2.ValidateOptions(4,4096,2,true,8);
+    int[] digits={14,8,24,6,11,12,21,13,1,26};
+    int[] hist={27,26,12,3,5,26,13,3,5,26,26,3,5};
+    var lcT=sT2.LookaheadCounters(hist,digits,7); var lcR=sR2.LookaheadCounters(hist,digits,7);
+    if(!Arrays.equals(lcT,lcR)) throw new AssertionError("lookahead "+Arrays.toString(lcT)+" vs "+Arrays.toString(lcR));
+    var lnT=sT2.LookaheadCounters(new int[]{1,2,3},digits,7); var lnR=sR2.LookaheadCounters(new int[]{1,2,3},digits,7);
+    if(lnT!=null||lnR!=null) throw new AssertionError("lookahead null "+Arrays.toString(lnT)+" "+Arrays.toString(lnR));
+   }
+  }
+
   // Scheduler + Checkpoint factories still route (regression)
   long t0=System.nanoTime(); int iters=20000;
   for(int i=0;i<iters;i++){ priT.SignedHadamard(x,signs,512,false); }
   long ms=(System.nanoTime()-t0)/1_000_000;
   System.out.printf("FULL_PARITY hadamard1024 %d iters %d ms (%.0f/s)%n",iters,ms,iters*1000.0/Math.max(1,ms));
-  System.out.println("FULL_MODULE_PARITY PASS (decoder generation linear prism qwen qwen35 qwen4 fixture quant mistral5 dflash2 experts vision ui server surgecore)");
+  System.out.println("FULL_MODULE_PARITY PASS (decoder generation linear/attention,prefix,prefill,swiglu prism qwen/mlp,resident qwen35 qwen4/math,prefill fixture quant mistral5 dflash2 experts vision ui server surgecore+structs)");
  }
 }

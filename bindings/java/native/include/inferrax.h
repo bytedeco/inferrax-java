@@ -180,6 +180,35 @@ int64_t nb_inferrax_max_image_file_bytes(void);
 int32_t nb_inferrax_default_max_pixels_cap(void);
 int32_t nb_inferrax_record_version(void);
 int32_t nb_inferrax_record_min_version(void);
+
+int32_t nb_inferrax_layout_checked(int64_t cols,int64_t rows,int32_t format,int64_t bytes,int64_t affine_bits,int64_t affine_group,int64_t scales_len,int64_t biases_len,int64_t * out_i64,float * out_f32);
+int32_t nb_inferrax_state_validate(int32_t nk,int32_t heads,int32_t dk,int32_t dv,int32_t conv,int32_t gate,int32_t rotary,int32_t pos,float eps,float theta,int32_t qsa_heads,int32_t qsa_dim,int32_t qsa_ratio,int32_t qsa_topk,const float * weights,int32_t wn);
+int32_t nb_inferrax_swiglu_cpu(const float * gate,int32_t width,int32_t hidden,const float * up,const float * down,int32_t out_rows,const float * x,int32_t xn,float * out,int32_t cap);
+int32_t nb_inferrax_swiglu_validate(int64_t total);
+int64_t nb_inferrax_delta_log_bytes(int64_t nk,int64_t dk,int64_t heads,int64_t dv,int64_t span);
+int32_t nb_inferrax_delta_record_fits(int64_t budget,int64_t used,int64_t nk,int64_t dk,int64_t heads,int64_t dv,int64_t span);
+int32_t nb_inferrax_qwen_convolve(const float * x,int32_t xn,const float * w,int32_t wn,int32_t kernel,const float * hist,int32_t hn,float * hist_out,int32_t hist_cap,float * out,int32_t cap);
+int32_t nb_inferrax_qwen_delta_step(float * memory,int32_t mn,const float * q,int32_t qn,const float * k,int32_t kn,float * v,int32_t vn,float decay,float beta);
+int32_t nb_inferrax_qwen_rotate(float * x,int32_t xn,int32_t rotary,float theta,int32_t pos);
+int32_t nb_inferrax_qwen_softmax_inplace(float * x,int32_t xn);
+int32_t nb_inferrax_qwen_split_next(const float * packed,int32_t pn,const float * ba,int32_t bn,int64_t nk,int64_t nv,int64_t dk,int64_t dv,float * qkv_out,float * z_out,float * b_out,float * a_out);
+int32_t nb_inferrax_qwen_is_linear(int32_t has_types,const char * typ,int32_t has_typ,int64_t index,int64_t interval);
+int64_t nb_inferrax_qwen_resident_span(int64_t bytes,int64_t per_token);
+int32_t nb_inferrax_qwen_resident_linear_eligible(const char * model_type,int64_t indexer_budget,int64_t nv,int64_t dk,int64_t dv,int64_t kernel,int32_t has_qkvz);
+int32_t nb_inferrax_mlp_next_routes(const int32_t * ids,int32_t n,const float * weights,const int32_t * row_lens,int32_t nrows,int32_t * cursors,int32_t * out,int32_t cap);
+int32_t nb_inferrax_mlp_complete_triples(int32_t * planes,int32_t n);
+int64_t nb_inferrax_shortconv_finish_window(int64_t history_len,int64_t rejected,int64_t kernel,int64_t dilation);
+int32_t nb_inferrax_prefill_assign_slots(const int32_t * toks,const int32_t * ranks,const float * wts,int32_t n,const int32_t * offsets,int32_t off_n,int32_t top_k,int32_t total_tokens,int32_t * tok_slots,int32_t * sorted_tok,float * sorted_wt,int32_t * tiles,int32_t tiles_cap,int32_t * wave_counts,int32_t wave_cap,int64_t * out_counts);
+int32_t nb_inferrax_prefill_group_plan(int32_t width,int32_t hidden,int32_t flags,int64_t cache_budget,int64_t unique,int64_t experts,int64_t * out);
+int32_t nb_inferrax_prefill_outer_slabs(int64_t total,int64_t * out,int32_t cap);
+int64_t nb_inferrax_prefill_capture_window(int64_t token_count,int64_t cap_k);
+int32_t nb_inferrax_prefill_capture_slot(const int32_t * cap_ids,int32_t n,int32_t layer);
+int32_t nb_inferrax_scheduler_multimodal_lcp(const int32_t * ta,int32_t na,const int32_t * tb,int32_t nb,const int64_t * ka,int32_t nka,const int64_t * kb,int32_t nkb);
+int32_t nb_inferrax_scheduler_trim_snapshots(const int64_t * pos,int32_t n,int64_t max_keep,int64_t * out,int32_t cap);
+int32_t nb_inferrax_scheduler_select_checkpoints(const int64_t * raw,int32_t n,int64_t cached_len,int64_t prompt_len,int64_t * out,int32_t cap);
+int32_t nb_inferrax_scheduler_validate_options(int64_t max_seq,int64_t token_budget,int64_t lookahead,int32_t has_dflash,int64_t max_drafts);
+int32_t nb_inferrax_lookahead_counters(const int32_t * ids,int32_t n,const int32_t * digits,int64_t cap,int32_t * out,int32_t out_cap);
+
 void nb_inferrax_free_string(char *p);
 #ifdef __cplusplus
 }

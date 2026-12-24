@@ -208,5 +208,33 @@ public final class NativeInferraxJNI implements AutoCloseable {
  public static native int nbInferraxDefaultMaxPixelsCap();
  public static native int nbInferraxRecordVersion();
  public static native int nbInferraxRecordMinVersion();
+
+ public static native int nbInferraxLayoutChecked(long a0,long a1,int a2,long a3,long a4,long a5,long a6,long a7,long[] a8,float[] a9);
+ public static native int nbInferraxStateValidate(int a0,int a1,int a2,int a3,int a4,int a5,int a6,int a7,float a8,float a9,int a10,int a11,int a12,int a13,float[] a14,int a15);
+ public static native int nbInferraxSwigluCpu(float[] a0,int a1,int a2,float[] a3,float[] a4,int a5,float[] a6,int a7,float[] a8,int a9);
+ public static native int nbInferraxSwigluValidate(long a0);
+ public static native long nbInferraxDeltaLogBytes(long a0,long a1,long a2,long a3,long a4);
+ public static native int nbInferraxDeltaRecordFits(long a0,long a1,long a2,long a3,long a4,long a5,long a6);
+ public static native int nbInferraxQwenConvolve(float[] a0,int a1,float[] a2,int a3,int a4,float[] a5,int a6,float[] a7,int a8,float[] a9,int a10);
+ public static native int nbInferraxQwenDeltaStep(float[] a0,int a1,float[] a2,int a3,float[] a4,int a5,float[] a6,int a7,float a8,float a9);
+ public static native int nbInferraxQwenRotate(float[] a0,int a1,int a2,float a3,int a4);
+ public static native int nbInferraxQwenSoftmaxInplace(float[] a0,int a1);
+ public static native int nbInferraxQwenSplitNext(float[] a0,int a1,float[] a2,int a3,long a4,long a5,long a6,long a7,float[] a8,float[] a9,float[] a10,float[] a11);
+ public static native int nbInferraxQwenIsLinear(int a0,String a1,int a2,long a3,long a4);
+ public static native long nbInferraxQwenResidentSpan(long a0,long a1);
+ public static native int nbInferraxQwenResidentLinearEligible(String a0,long a1,long a2,long a3,long a4,long a5,int a6);
+ public static native int nbInferraxMlpNextRoutes(int[] a0,int a1,float[] a2,int[] a3,int a4,int[] a5,int[] a6,int a7);
+ public static native int nbInferraxMlpCompleteTriples(int[] a0,int a1);
+ public static native long nbInferraxShortconvFinishWindow(long a0,long a1,long a2,long a3);
+ public static native int nbInferraxPrefillAssignSlots(int[] a0,int[] a1,float[] a2,int a3,int[] a4,int a5,int a6,int a7,int[] a8,int[] a9,float[] a10,int[] a11,int a12,int[] a13,int a14,long[] a15);
+ public static native int nbInferraxPrefillGroupPlan(int a0,int a1,int a2,long a3,long a4,long a5,long[] a6);
+ public static native int nbInferraxPrefillOuterSlabs(long a0,long[] a1,int a2);
+ public static native long nbInferraxPrefillCaptureWindow(long a0,long a1);
+ public static native int nbInferraxPrefillCaptureSlot(int[] a0,int a1,int a2);
+ public static native int nbInferraxSchedulerMultimodalLcp(int[] a0,int a1,int[] a2,int a3,long[] a4,int a5,long[] a6,int a7);
+ public static native int nbInferraxSchedulerTrimSnapshots(long[] a0,int a1,long a2,long[] a3,int a4);
+ public static native int nbInferraxSchedulerSelectCheckpoints(long[] a0,int a1,long a2,long a3,long[] a4,int a5);
+ public static native int nbInferraxSchedulerValidateOptions(long a0,long a1,long a2,int a3,long a4);
+ public static native int nbInferraxLookaheadCounters(int[] a0,int a1,int[] a2,long a3,int[] a4,int a5);
  public static native void nbInferraxFreeString(long a0);
 }

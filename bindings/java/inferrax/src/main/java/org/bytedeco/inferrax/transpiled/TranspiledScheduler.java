@@ -31,6 +31,31 @@ public final class TranspiledScheduler extends org.bytedeco.inferrax.api.Abstrac
  public String StatsJson(){check(); return NativeInferraxJNI.nbInferraxSchedulerStatsJson(handle);}
   public void SetPrefixCapacity(int c){check(); NativeInferraxJNI.nbInferraxSchedulerSetPrefixCapacity(handle,c);}
  public void ClearPrefix(){check(); NativeInferraxJNI.nbInferraxSchedulerClearPrefix(handle);}
+
+ public int MultimodalLcp(int[] ta,long[] ka,int[] tb,long[] kb){
+  check(); int r=NativeInferraxJNI.nbInferraxSchedulerMultimodalLcp(ta,ta.length,tb,tb.length,ka,ka.length,kb,kb.length);
+  if(r<0) throw new IllegalArgumentException(NativeInferraxJNI.nbInferraxLastError()); return r;
+ }
+ public long[] TrimSnapshots(long[] pos,long maxKeep){
+  check(); long[] out=new long[Math.max(1,pos.length)]; int r=NativeInferraxJNI.nbInferraxSchedulerTrimSnapshots(pos,pos.length,maxKeep,out,out.length);
+  if(r<0) throw new IllegalArgumentException(NativeInferraxJNI.nbInferraxLastError()); return java.util.Arrays.copyOf(out,r);
+ }
+ public long[] SelectPrefillCheckpoints(long[] raw,long cachedLen,long promptLen){
+  check(); long[] out=new long[Math.max(1,raw.length+16)]; int r=NativeInferraxJNI.nbInferraxSchedulerSelectCheckpoints(raw,raw.length,cachedLen,promptLen,out,out.length);
+  if(r<0) throw new IllegalArgumentException(NativeInferraxJNI.nbInferraxLastError()); return java.util.Arrays.copyOf(out,r);
+ }
+ public void ValidateOptions(long maxSeq,long tokenBudget,long lookahead,boolean hasDflash,long maxDrafts){
+  check(); int r=NativeInferraxJNI.nbInferraxSchedulerValidateOptions(maxSeq,tokenBudget,lookahead,hasDflash?1:0,maxDrafts);
+  if(r!=0) throw new IllegalArgumentException(NativeInferraxJNI.nbInferraxLastError());
+ }
+ public int[] LookaheadCounters(int[] ids,int[] digits,long cap){
+  check(); int capInt=(int)Math.min(Integer.MAX_VALUE,Math.max(0,cap));
+  int[] out=new int[Math.max(1,capInt)];
+  int r=NativeInferraxJNI.nbInferraxLookaheadCounters(ids,ids.length,digits,cap,out,out.length);
+  if(r==-2) return null;
+  if(r<0) throw new IllegalArgumentException(NativeInferraxJNI.nbInferraxLastError());
+  return java.util.Arrays.copyOf(out,r);
+ }
  @Override public void Close(){ if(handle!=0){NativeInferraxJNI.nbInferraxSchedulerDelete(handle); handle=0;} }
  public void close(){Close();}
 }

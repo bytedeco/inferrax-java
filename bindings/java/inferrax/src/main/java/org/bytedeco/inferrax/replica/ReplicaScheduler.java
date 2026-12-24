@@ -79,5 +79,103 @@ public final class ReplicaScheduler extends org.bytedeco.inferrax.api.AbstractIn
  public String StatsJson(){ JSONObject o=new JSONObject(); o.put("capacity",cap);o.put("entries",cache.size());o.put("hits",hits);o.put("misses",misses);o.put("cached_tokens_read",readTokens);o.put("max_model_len",ctx);o.put("max_sequences",maxSeq); return o.toString(); }
   public void SetPrefixCapacity(int c){cap=Math.max(0,c); while(cache.size()>cap)cache.pollFirst();}
  public void ClearPrefix(){cache.clear();}
+
+ // scheduler.rs multimodal_lcp (keys flattened [start,nTokens,hash])
+ public int MultimodalLcp(int[] ta,long[] ka,int[] tb,long[] kb){
+  if(ka.length%3!=0||kb.length%3!=0) throw new IllegalArgumentException("invalid image span keys");
+  int lcp=0; while(lcp<Math.min(ta.length,tb.length)&&ta[lcp]==tb[lcp]) lcp++;
+  java.util.List<long[]> ak=new java.util.ArrayList<>(),bk=new java.util.ArrayList<>();
+  for(int i=0;i+2<ka.length;i+=3) if(ka[i]<lcp) ak.add(new long[]{ka[i],ka[i+1],ka[i+2]});
+  for(int i=0;i+2<kb.length;i+=3) if(kb[i]<lcp) bk.add(new long[]{kb[i],kb[i+1],kb[i+2]});
+  if(ak.isEmpty()&&bk.isEmpty()) return lcp;
+  int ia=0,ib=0;
+  while(true){
+   long[] a=ia<ak.size()?ak.get(ia++):null; long[] b=ib<bk.size()?bk.get(ib++):null;
+   if(a!=null&&b!=null){ if(!java.util.Arrays.equals(a,b)){ lcp=(int)Math.min(lcp,Math.min(a[0],b[0])); break; } if(a[0]+a[1]>lcp){ lcp=(int)a[0]; break; } }
+   else if(a!=null){ lcp=(int)Math.min(lcp,a[0]); break; }
+   else if(b!=null){ lcp=(int)Math.min(lcp,b[0]); break; }
+   else break;
+  }
+  return lcp;
+ }
+ public long[] TrimSnapshots(long[] posIn,long maxKeep){
+  java.util.List<Long> v=new java.util.ArrayList<>(); for(long x:posIn)v.add(x);
+  if(maxKeep<=0) return new long[0];
+  if(v.size()<=maxKeep){ long[] o=new long[v.size()]; for(int i=0;i<o.length;i++)o[i]=v.get(i); return o; }
+  if(maxKeep==1) return new long[]{v.get(v.size()-1)};
+  long first=v.remove(0); long keepTail=maxKeep-1; int dropN=(int)Math.max(0,v.size()-keepTail);
+  for(int i=0;i<dropN;i++) v.remove(0);
+  v.add(0,first);
+  long[] o=new long[v.size()]; for(int i=0;i<o.length;i++)o[i]=v.get(i); return o;
+ }
+ public long[] SelectPrefillCheckpoints(long[] rawIn,long cachedLen,long promptLen){
+  if(promptLen<=cachedLen+2) return new long[0];
+  long minGap=promptLen-cachedLen>=1024?256:1;
+  java.util.TreeSet<Long> semSet=new java.util.TreeSet<>(); for(long cp:rawIn) if(cp>cachedLen&&cp<promptLen) semSet.add(cp);
+  java.util.List<Long> cands=new java.util.ArrayList<>(semSet);
+  Long firstSem=cands.isEmpty()?null:cands.get(0);
+  Long lastSem=null; if(!cands.isEmpty()&&promptLen-cands.get(cands.size()-1)>=4) lastSem=cands.get(cands.size()-1);
+  long periodicStart=firstSem!=null?firstSem:cachedLen;
+  if(promptLen-periodicStart>=8192){
+   long pp=((periodicStart/4096)+1)*4096;
+   while(pp+1024<promptLen){ boolean near=false; for(long c:cands) if(Math.abs(c-pp)<1024)near=true; if(!near)cands.add(pp); pp+=4096; }
+  }
+  java.util.Collections.sort(cands); cands=new java.util.ArrayList<>(new java.util.TreeSet<>(cands));
+  if(cands.isEmpty()) return new long[0];
+  java.util.List<Long> spaced=new java.util.ArrayList<>();
+  for(long cp:cands){
+   boolean anchor=(firstSem!=null&&cp==firstSem)||(lastSem!=null&&cp==lastSem);
+   if(!anchor&&promptLen-cachedLen>=1024){ if(cp-cachedLen<minGap||promptLen-cp<minGap) continue; }
+   if(spaced.isEmpty()||anchor||cp-spaced.get(spaced.size()-1)>=minGap) spaced.add(cp);
+  }
+  java.util.List<Long> outv;
+  if(spaced.size()>5){
+   long first=firstSem!=null?firstSem:spaced.get(0); long mid=spaced.get(spaced.size()/2);
+   java.util.List<Long> tail=spaced.subList(spaced.size()-3,spaced.size());
+   outv=new java.util.ArrayList<>(); outv.add(first);
+   if(mid>first&&mid<tail.get(0)) outv.add(mid);
+   for(long t:tail) if(t>outv.get(outv.size()-1)) outv.add(t);
+  } else outv=spaced;
+  long[] o=new long[outv.size()]; for(int i=0;i<o.length;i++)o[i]=outv.get(i); return o;
+ }
+ public void ValidateOptions(long maxSeq,long tokenBudget,long lookahead,boolean hasDflash,long maxDrafts){
+  if(maxSeq==0||maxSeq>=Integer.MAX_VALUE) throw new IllegalArgumentException("max_sequences must be between 1 and i32::MAX - 1");
+  if(tokenBudget==0||tokenBudget>Integer.MAX_VALUE) throw new IllegalArgumentException("token_budget must be between 1 and i32::MAX");
+  if(hasDflash&&(lookahead==0||lookahead>maxDrafts)) throw new IllegalArgumentException("DFlash2 max_drafts must be between 1 and "+maxDrafts);
+ }
+ public int[] LookaheadCounters(int[] idsIn,int[] digits,long cap){
+  if(digits==null||digits.length!=10) throw new IllegalArgumentException("invalid digit ids");
+  if(cap<0) throw new IllegalArgumentException("invalid lookahead cap");
+  java.util.List<Integer> ids=new java.util.ArrayList<>(); for(int v:idsIn)ids.add(v);
+  java.util.function.IntPredicate isDigit=t->{for(int d:digits)if(d==t)return true;return false;};
+  int end=-1; for(int i=0;i<Math.min(33,ids.size());i++){ if(isDigit.test(ids.get(ids.size()-1-i))){end=i;break;} }
+  if(end<0||end==0) return null;
+  java.util.List<Integer> sep=new java.util.ArrayList<>(ids.subList(ids.size()-end,ids.size()));
+  long[] values=new long[3];
+  java.util.List<Integer> cur=new java.util.ArrayList<>(ids);
+  for(int vi=0;vi<3;vi++){
+   if(cur.size()<sep.size()||!cur.subList(cur.size()-sep.size(),cur.size()).equals(sep)) return null;
+   cur=new java.util.ArrayList<>(cur.subList(0,cur.size()-sep.size()));
+   int len=0; for(int i=cur.size()-1;i>=0&&len<20;i--){ if(isDigit.test(cur.get(i)))len++;else break; }
+   if(!(len>=1&&len<=19)) return null;
+   java.util.List<Integer> field=cur.subList(cur.size()-len,cur.size());
+   if(len>1&&field.get(0)==digits[0]) return null;
+   long val=0;
+   for(int id:field){ int dig=-1; for(int d=0;d<10;d++)if(digits[d]==id)dig=d; if(dig<0)return null; try{val=Math.addExact(Math.multiplyExact(val,10L),(long)dig);}catch(ArithmeticException e){return null;} }
+   values[vi]=val;
+   cur=new java.util.ArrayList<>(cur.subList(0,cur.size()-len));
+  }
+  long last=values[0],middle=values[1],first=values[2]; long step=last-middle;
+  if(step!=middle-first||step==0) return null;
+  java.util.List<Integer> outv=new java.util.ArrayList<>();
+  while(outv.size()<cap){
+   long next; try{next=Math.addExact(last,step);}catch(ArithmeticException e){break;}
+   if(next<0)break;
+   String fs=Long.toString(next);
+   java.util.List<Integer> chain=new java.util.ArrayList<>(); for(int i=0;i<fs.length();i++)chain.add(digits[fs.charAt(i)-'0']); chain.addAll(sep);
+   int take=(int)Math.min(cap-outv.size(),chain.size()); outv.addAll(chain.subList(0,take)); last=next;
+  }
+  int[] o=new int[outv.size()]; for(int i=0;i<o.length;i++)o[i]=outv.get(i); return o;
+ }
  @Override public void Close(){waiting.clear();running.clear();} public void close(){Close();}
 }

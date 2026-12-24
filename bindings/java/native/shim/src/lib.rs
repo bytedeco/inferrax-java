@@ -1728,3 +1728,515 @@ fn splitmix64(mut x:u64)->u64{ x=x.wrapping_add(0x9e3779b97f4a7c15); let mut z=x
 #[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_default_max_pixels_cap()->i32{4194304}
 #[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_record_version()->i32{5}
 #[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_record_min_version()->i32{4}
+
+// ---------- submodule transpilation round: linear/qwen/qwen4/scheduler ----------
+fn i64_slice(p:*const i64,n:i32)->Result<Vec<i64>,String>{
+    if n<0{return Err("negative length".into());} if n==0{return Ok(vec![]);}
+    if p.is_null(){return Err("null i64 pointer".into());}
+    Ok(unsafe{std::slice::from_raw_parts(p,n as usize)}.to_vec())
+}
+fn silu_f(x:f32)->f32{ x*sigmoid_f(x) }
+fn prod_checked(a:usize,b:usize)->Result<usize,String>{ a.checked_mul(b).ok_or_else(||"tensor dimensions overflow".to_string()) }
+fn width_err(name:&str,x:&[f32],n:usize)->Result<(),String>{
+    if x.len()!=n||n==0{ return Err(format!("{name}: expected {n} elements, got {}",x.len())); } Ok(())
+}
+
+// linear.rs Layout::checked. format: 0=F32(4B) 1=F16(2B) 2=BF16(2B). affine_bits=0 => no affine.
+// out_i64[8]=cols,bits,group,format,weight_stride,param_stride,lane_tile(0),quant_fmt(0); out_f32[2]=silu_scale(0),tensor_scale(1)
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_layout_checked(cols:i64,rows:i64,format:i32,bytes:i64,affine_bits:i64,affine_group:i64,scales_len:i64,biases_len:i64,out_i64:*mut i64,out_f32:*mut f32)->i32{
+    let run=||->Result<(Vec<i64>,Vec<f32>),String>{
+        if cols<=0||rows<=0||cols>(u32::MAX as i64){ return Err(format!("invalid linear shape [{rows}, {cols}]")); }
+        let size:usize=match format{0=>4,1=>2,2=>2,_=>return Err(format!("unsupported linear float dtype format {format}"))};
+        let (cols_u,rows_u)=(cols as usize,rows as usize);
+        let (bits,group,weight_stride,param_stride):(usize,usize,usize,usize)=
+        if affine_bits!=0{
+            if !matches!(affine_bits,2|3|4|5|6|8){ return Err("expected U32 affine weights with 2, 3, 4, 5, 6 or 8 bits".into()); }
+            let row_bits=prod_checked(cols_u,affine_bits as usize)?;
+            if row_bits%32!=0||affine_group<=0||cols_u%(affine_group as usize)!=0{ return Err("affine rows must contain complete U32 words and groups".into()); }
+            let stride=cols_u/(affine_group as usize)*size;
+            if rows_u.checked_mul(stride)!=Some(scales_len as usize)||scales_len!=biases_len{ return Err("affine scale or bias length does not match the groups".into()); }
+            (affine_bits as usize,affine_group as usize,row_bits/8,stride)
+        } else { (0,0,prod_checked(cols_u,size)?,0) };
+        if rows_u.checked_mul(weight_stride)!=Some(bytes as usize){ return Err(format!("weight length does not match [{rows}, {cols}]")); }
+        Ok((vec![cols,bits as i64,group as i64,format as i64,weight_stride as i64,param_stride as i64,0,0],vec![0.0f32,1.0f32]))
+    };
+    match run(){
+        Ok((iv,fv))=>{
+            if out_i64.is_null()||out_f32.is_null(){ set_err("null layout output"); return -1; }
+            unsafe{ std::ptr::copy_nonoverlapping(iv.as_ptr(),out_i64,iv.len()); std::ptr::copy_nonoverlapping(fv.as_ptr(),out_f32,fv.len()); }
+            0
+        },Err(e)=>{set_err(&e);-1}}
+}
+
+// linear/attention.rs State::new_with_qsa validation (shape+qsa+expected weights length/finiteness). Returns 0 ok.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_state_validate(
+    nk:i32,heads:i32,dk:i32,dv:i32,conv:i32,gate:i32,rotary:i32,pos:i32,eps:f32,theta:f32,
+    qsa_heads:i32,qsa_dim:i32,qsa_ratio:i32,qsa_topk:i32,
+    weights:*const f32,wn:i32)->i32{
+    let run=||->Result<(),String>{
+        let w=f32_slice(weights,wn)?;
+        if !(1..=64).contains(&heads)||nk==0||(nk!=0&&heads%nk!=0)||!(1..=256).contains(&dk)||!(1..=256).contains(&dv)
+            ||conv<0||conv>8||(if conv==0{gate>2}else{gate>1})||rotary>dk||rotary%2!=0
+            ||(conv==0&&dk!=dv)||pos!=0||!eps.is_finite()||eps<=0.0||!theta.is_finite()||theta<=0.0{
+            return Err("invalid resident attention shape".into());
+        }
+        if qsa_topk>0{
+            if conv!=0||qsa_heads==0||qsa_heads>16||qsa_dim==0||qsa_dim>256||qsa_ratio==0||qsa_topk>2048||rotary>qsa_dim{
+                return Err("invalid resident QSA shape".into());
+            }
+        }
+        let qsa_norms=if conv==0&&qsa_topk>0{2*qsa_dim}else{0};
+        let expected:usize=if conv==0{ (2*dk+qsa_norms) as usize } else {
+            ((2*(nk as usize)*(dk as usize)+(heads as usize)*(dv as usize))*(conv as usize)+2*(heads as usize)+(dv as usize))
+        };
+        if w.len()!=expected||!w.iter().all(|v|v.is_finite()){ return Err("invalid resident attention weights".into()); }
+        Ok(())
+    };
+    match run(){Ok(())=>0,Err(e)=>{set_err(&e);-1}}
+}
+
+// linear/swiglu.rs CPU oracle: out[dh] = down * (silu(gate.x) * (up.x)); matrices row-major flat.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_swiglu_cpu(
+    gate:*const f32,width:i32,hidden:i32,up:*const f32,down:*const f32,out_rows:i32,
+    x:*const f32,xn:i32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<Vec<f32>,String>{
+        let (w,h,o)=(width as usize,hidden as usize,out_rows as usize);
+        if width<=0||hidden<=0||out_rows<=0||hidden>4_194_304||out_rows>4_194_304{ return Err("invalid SwiGLU dimensions".into()); }
+        let gv=f32_slice(gate,prod_checked(w,h)? as i32)?; let uv=f32_slice(up,prod_checked(w,h)? as i32)?;
+        let dv=f32_slice(down,prod_checked(h,o)? as i32)?; let xv=f32_slice(x,xn)?;
+        if xv.len()!=w{ return Err("invalid SwiGLU input".into()); }
+        check_f32(&xv)?; check_f32(&gv)?; check_f32(&uv)?; check_f32(&dv)?;
+        let mut hid=vec![0.0f32;h];
+        for i in 0..h{
+            let g: f32=gv[i*w..(i+1)*w].iter().zip(xv.iter()).map(|(a,b)|a*b).sum();
+            let u: f32=uv[i*w..(i+1)*w].iter().zip(xv.iter()).map(|(a,b)|a*b).sum();
+            hid[i]=silu_f(g)*u;
+        }
+        let mut res=vec![0.0f32;o];
+        for i in 0..o{ res[i]=dv[i*h..(i+1)*h].iter().zip(hid.iter()).map(|(a,b)|a*b).sum(); }
+        Ok(res)
+    };
+    match run(){Ok(xs)=>write_f32(out,&xs,cap),Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_swiglu_validate(total:i64)->i32{
+    if total>16_777_216 { set_err("oversized SwiGLU output"); -1 } else { 0 }
+}
+
+// linear/attention/prefix.rs: per-token log stride = 3*nk*dk + heads*(2*dv+1); bytes = span*stride*4.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_delta_log_bytes(nk:i64,dk:i64,heads:i64,dv:i64,span:i64)->i64{
+    if !(1..=16).contains(&span){ set_err("invalid Delta verification span"); return -1; }
+    let stride=3*nk*dk+heads*(2*dv+1);
+    match span.checked_mul(stride).and_then(|v|v.checked_mul(4)){ Some(b)=>b,None=>{set_err("Delta log size overflow");-1} }
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_delta_record_fits(budget:i64,used:i64,nk:i64,dk:i64,heads:i64,dv:i64,span:i64)->i32{
+    let b=nb_inferrax_delta_log_bytes(nk,dk,heads,dv,span);
+    if b<0{return -1;}
+    if b>budget-used {0} else {1}
+}
+
+// qwen.rs convolve: x mutated (out), history out = (history ++ x) drained first channels.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_convolve(x:*const f32,xn:i32,w:*const f32,wn:i32,kernel:i32,hist:*const f32,hn:i32,hist_out:*mut f32,hist_cap:i32,out:*mut f32,cap:i32)->i32{
+    let run=||->Result<(Vec<f32>,Vec<f32>),String>{
+        let mut xv=f32_slice(x,xn)?; let wv=f32_slice(w,wn)?; let mut hv=f32_slice(hist,hn)?;
+        if kernel<=0{ return Err("invalid convolution kernel".into()); }
+        width_err("conv1d.weight",&wv,prod_checked(xv.len(),kernel as usize)?)?;
+        let keep=wv.len()-xv.len();
+        if hv.is_empty(){ hv.resize(keep,0.0); }
+        if hv.len()!=keep{ return Err("invalid convolution state".into()); }
+        hv.extend_from_slice(&xv);
+        let channels=xv.len();
+        for (i,weights) in wv.chunks_exact(kernel as usize).enumerate(){
+            let sum: f32=weights.iter().enumerate().map(|(t,&weight)| hv[t*channels+i]*weight).sum();
+            xv[i]=silu_f(sum);
+        }
+        hv.drain(..channels);
+        Ok((xv,hv))
+    };
+    match run(){
+        Ok((xv,hv))=>{
+            let a=write_f32(out,&xv,cap); if a<0{ set_err("convolution output capacity"); return -1; }
+            let b=write_f32(hist_out,&hv,hist_cap); if b<0{ set_err("convolution history capacity"); return -1; }
+            b
+        },Err(e)=>{set_err(&e);-1}}
+}
+// qwen.rs delta_step in place: memory[m], q,k,v mutated (v := row.q after update).
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_delta_step(memory:*mut f32,mn:i32,q:*const f32,qn:i32,k:*const f32,kn:i32,v:*mut f32,vn:i32,decay:f32,beta:f32)->i32{
+    let run=||->Result<(),String>{
+        let qv=f32_slice(q,qn)?; let kv=f32_slice(k,kn)?;
+        if memory.is_null()||v.is_null(){ return Err("null delta state".into()); }
+        if qv.len()!=kv.len()||qv.is_empty()||(mn as usize)!=qv.len()*(vn as usize){ return Err("invalid delta step dimensions".into()); }
+        let mem=unsafe{std::slice::from_raw_parts_mut(memory,mn as usize)};
+        let vv=unsafe{std::slice::from_raw_parts_mut(v,vn as usize)};
+        for (row,value) in mem.chunks_exact_mut(kv.len()).zip(vv.iter_mut()){
+            let correction=(*value-decay*dot_f(row,&kv))*beta;
+            for (s,&key) in row.iter_mut().zip(kv.iter()){ *s=decay**s+key*correction; }
+            *value=dot_f(row,&qv);
+        }
+        Ok(())
+    };
+    match run(){Ok(())=>0,Err(e)=>{set_err(&e);-1}}
+}
+// qwen.rs rotate (RoPE) in place.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_rotate(x:*mut f32,xn:i32,rotary:i32,theta:f32,pos:i32)->i32{
+    if x.is_null()||rotary<0||(rotary as usize)>(xn as usize){ set_err("invalid rotary dimensions"); return -1; }
+    let v=unsafe{std::slice::from_raw_parts_mut(x,xn as usize)};
+    let half=(rotary as usize)/2;
+    for i in 0..half{
+        let angle=(pos as f32)*theta.powf(-(i as f32)/(half as f32));
+        let (s,c)=angle.sin_cos();
+        let (a,b)=(v[i],v[half+i]);
+        v[i]=a*c-b*s; v[half+i]=b*c+a*s;
+    }
+    0
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_softmax_inplace(x:*mut f32,xn:i32)->i32{
+    if x.is_null()||xn<=0{ set_err("empty softmax"); return -1; }
+    let v=unsafe{std::slice::from_raw_parts_mut(x,xn as usize)};
+    match softmax_inplace(v){Ok(())=>0,Err(e)=>{set_err(&e);-1}}
+}
+// qwen.rs DeltaDims::split_next.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_split_next(packed:*const f32,pn:i32,ba:*const f32,bn:i32,nk:i64,nv:i64,dk:i64,dv:i64,qkv_out:*mut f32,z_out:*mut f32,b_out:*mut f32,a_out:*mut f32)->i32{
+    let run=||->Result<(Vec<f32>,Vec<f32>,Vec<f32>,Vec<f32>),String>{
+        let pv=f32_slice(packed,pn)?; let bv=f32_slice(ba,bn)?;
+        let (nk,nv,dk,dv)=(nk as usize,nv as usize,dk as usize,dv as usize);
+        if nk==0||nv%nk!=0{ return Err("linear value head count must be a multiple of key head count".into()); }
+        width_err("in_proj_qkvz",&pv,2*(nk*dk+nv*dv))?; width_err("in_proj_ba",&bv,2*nv)?;
+        let group=nv/nk; let vg=group*dv;
+        let mut qkv=vec![0.0f32;2*nk*dk+nv*dv]; let mut z=Vec::with_capacity(nv*dv);
+        let mut b=Vec::with_capacity(nv); let mut a=Vec::with_capacity(nv);
+        for (i,h) in pv.chunks_exact(2*(dk+vg)).enumerate(){
+            let k=(nk+i)*dk; let v=2*nk*dk+i*vg;
+            qkv[i*dk..(i+1)*dk].copy_from_slice(&h[..dk]);
+            qkv[k..k+dk].copy_from_slice(&h[dk..2*dk]);
+            qkv[v..v+vg].copy_from_slice(&h[2*dk..2*dk+vg]);
+            z.extend_from_slice(&h[2*dk+vg..]);
+        }
+        for h in bv.chunks_exact(2*group){ b.extend_from_slice(&h[..group]); a.extend_from_slice(&h[group..]); }
+        Ok((qkv,z,b,a))
+    };
+    match run(){
+        Ok((qkv,z,b,a))=>{
+            if write_f32(qkv_out,&qkv,qkv.len() as i32)<0||write_f32(z_out,&z,z.len() as i32)<0||write_f32(b_out,&b,b.len() as i32)<0||write_f32(a_out,&a,a.len() as i32)<0{ set_err("split_next output capacity"); return -1; }
+            0
+        },Err(e)=>{set_err(&e);-1}}
+}
+// qwen.rs is_linear: layer_types null -> i % interval != interval-1 (interval default 4); else string match. typ="" when null.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_is_linear(has_types:i32,typ:*const c_char,has_typ:i32,index:i64,interval:i64)->i32{
+    if has_types!=0{
+        if has_typ==0{ set_err(&format!("invalid attention type for layer {index}")); return -1; }
+        return match rs(typ).as_str(){ "linear_attention"=>1,"full_attention"|"indexed_attention"=>0,
+            other=>{ set_err(&format!("invalid attention type for layer {index}: {other}")); -1 } };
+    }
+    let iv=if interval<=0{4}else{interval};
+    if index%iv!=iv-1 {1} else {0}
+}
+// qwen/resident.rs span bound: ((32<<20)-bytes)/per_token min 8 (per_token>0 guard).
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_resident_span(bytes:i64,per_token:i64)->i64{
+    if per_token<=0{ set_err("invalid resident per-token bytes"); return -1; }
+    let room=(32<<20)-bytes;
+    if room<=0{return 0;}
+    ((room/per_token).min(8)).max(0)
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_qwen_resident_linear_eligible(model_type:*const c_char,indexer_budget:i64,nv:i64,dk:i64,dv:i64,kernel:i64,has_qkvz:i32)->i32{
+    if rs(model_type)!="qwen4_moe_text"||indexer_budget<0||indexer_budget>2048{return 0;}
+    if nv>64||dk>256||dv>256||kernel>8||has_qkvz!=0{return 0;}
+    1
+}
+// qwen/mlp.rs next_routes. ids/weights flattened rows; row_lens; cursors mutated in/out; out int quads [expert,row,cursor,weightBits].
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_mlp_next_routes(ids:*const i32,n:i32,weights:*const f32,row_lens:*const i32,nrows:i32,cursors:*mut i32,out:*mut i32,cap:i32)->i32{
+    let run=||->Result<Vec<i32>,String>{
+        let idv=i32_slice(ids,n)?; let wv=f32_slice(weights,n)?; let lens=i32_slice(row_lens,nrows)?;
+        if cursors.is_null()||out.is_null(){ return Err("null next_routes state".into()); }
+        let curs=unsafe{std::slice::from_raw_parts_mut(cursors,nrows as usize)};
+        let mut rows:Vec<Vec<(i32,f32)>>=Vec::new(); let mut off=0usize;
+        for (r,&len) in lens.iter().enumerate(){
+            let len=len as usize;
+            if off+len>idv.len(){ return Err("invalid route row length".into()); }
+            rows.push((0..len).map(|j|(idv[off+j],wv[off+j])).collect());
+            off+=len; let _=r;
+        }
+        let mut sel:Vec<i32>=Vec::with_capacity(16);
+        'rows: for (top,&cursor) in rows.iter().zip(curs.iter()){
+            for &(id,_) in &top[(cursor as usize)..]{
+                if !sel.contains(&id){ if sel.len()==16{break 'rows;} sel.push(id); }
+            }
+        }
+        let mut flat:Vec<i32>=Vec::new();
+        for (row,(top,cursor)) in rows.iter().zip(curs.iter_mut()).enumerate(){
+            while let Some(&(id,p))=top.get(*cursor as usize){
+                if !sel.contains(&id){break;}
+                flat.extend_from_slice(&[id,row as i32,*cursor,p.to_bits() as i32]);
+                *cursor+=1;
+            }
+        }
+        if cap<(flat.len() as i32){ return Err("next_routes output capacity".into()); }
+        unsafe{ std::ptr::copy_nonoverlapping(flat.as_ptr(),out,flat.len()); }
+        Ok(flat)
+    };
+    match run(){Ok(f)=>((f.len()/4) as i32),Err(e)=>{set_err(&e);-1}}
+}
+// qwen/mlp.rs complete_triples over flattened 0/1 planes [n*3]; incomplete triples zeroed. Returns complete count.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_mlp_complete_triples(planes:*mut i32,n:i32)->i32{
+    if planes.is_null()||n<0||n%3!=0{ set_err("invalid triples length"); return -1; }
+    let v=unsafe{std::slice::from_raw_parts_mut(planes,n as usize)};
+    let mut complete=0;
+    for triple in v.chunks_exact_mut(3){
+        if triple.iter().all(|&x|x!=0){ complete+=1; } else { triple.fill(0); }
+    }
+    complete
+}
+// qwen4/math.rs ShortConv window bookkeeping helpers are in Java struct logic; finish_window arithmetic here:
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_shortconv_finish_window(history_len:i64,rejected:i64,kernel:i64,dilation:i64)->i64{
+    let drop=rejected.min(history_len).max(0);
+    let after=history_len-drop;
+    let keep=(kernel-1)*dilation;
+    let _=keep;
+    after.min((kernel-1)*dilation).max(0)
+    // note: Java applies drain-front then truncate; length result = min(after, keep) when after>keep else after (truncate only shrinks)
+}
+// linear/prefill.rs + qwen4/prefill.rs wave assignment.
+// buckets flattened [(tok,rank,wt)] with offsets[expert+1]. out_counts[3]=waves,sorted,tiles.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prefill_assign_slots(
+    toks:*const i32,ranks:*const i32,wts:*const f32,n:i32,offsets:*const i32,off_n:i32,top_k:i32,total_tokens:i32,
+    tok_slots:*mut i32,sorted_tok:*mut i32,sorted_wt:*mut f32,tiles_out:*mut i32,tiles_cap:i32,wave_counts_out:*mut i32,wave_cap:i32,out_counts:*mut i64)->i32{
+    let run=||->Result<(Vec<i32>,Vec<i32>,Vec<i32>,Vec<f32>,Vec<i32>,Vec<i64>),String>{
+        let tv=i32_slice(toks,n)?; let rv=i32_slice(ranks,n)?; let wv=f32_slice(wts,n)?; let off=i32_slice(offsets,off_n)?;
+        if top_k<=0||total_tokens<0||off.len()<1{ return Err("invalid prefill slot assignment".into()); }
+        let experts=(off.len()-1) as i32;
+        let mut slots=vec![-1i32;(total_tokens as usize)*(top_k as usize)];
+        let mut waves_tiles:Vec<i32>=Vec::new(); let mut waves_tok:Vec<i32>=Vec::new(); let mut waves_wt:Vec<f32>=Vec::new();
+        let mut wave_counts:Vec<i32>=Vec::new();
+        let mut cur_tiles:Vec<i32>=Vec::new(); let mut cur_tok:Vec<i32>=Vec::new(); let mut cur_wt:Vec<f32>=Vec::new();
+        let mut global_base: i32=0;
+        let flush=|tiles:&mut Vec<i32>,tok:&mut Vec<i32>,wt:&mut Vec<f32>,all_t:&mut Vec<i32>,all_tok:&mut Vec<i32>,all_wt:&mut Vec<f32>,counts:&mut Vec<i32>|{
+            if !tiles.is_empty(){ counts.push(tok.len() as i32); all_t.extend_from_slice(tiles); all_tok.extend_from_slice(tok); all_wt.extend_from_slice(wt); tiles.clear(); tok.clear(); wt.clear(); }
+        };
+        for eid in 0..experts{
+            let start=off[eid as usize] as usize; let end=off[(eid+1) as usize] as usize;
+            if start>end||end>tv.len(){ return Err("invalid expert bucket range".into()); }
+            let items=&tv[start..end];
+            for chunk in items.chunks(64){
+                if cur_tok.len()+chunk.len()>8192{
+                    global_base+=cur_tok.len() as i32;
+                    flush(&mut cur_tiles,&mut cur_tok,&mut cur_wt,&mut waves_tiles,&mut waves_tok,&mut waves_wt,&mut wave_counts);
+                }
+                let slot_start=cur_tok.len() as i32;
+                let cstart=start+ (chunk.as_ptr() as usize - items.as_ptr() as usize)/4;
+                for (j,&tok) in chunk.iter().enumerate(){
+                    let idx=cstart+j;
+                    let rank=rv[idx];
+                    let sl=cur_tok.len() as i32;
+                    cur_tok.push(tok); cur_wt.push(wv[idx]);
+                    let cell=(tok as usize)*(top_k as usize)+(rank as usize);
+                    if cell>=slots.len(){ return Err("invalid routed token slot".into()); }
+                    slots[cell]=global_base+sl;
+                }
+                cur_tiles.extend_from_slice(&[eid,slot_start,chunk.len() as i32,0]);
+            }
+        }
+        flush(&mut cur_tiles,&mut cur_tok,&mut cur_wt,&mut waves_tiles,&mut waves_tok,&mut waves_wt,&mut wave_counts);
+        let counts=vec![wave_counts.len() as i64,waves_tok.len() as i64,(waves_tiles.len()/4) as i64];
+        Ok((slots,waves_tiles,waves_tok,waves_wt,wave_counts,counts))
+    };
+    match run(){
+        Ok((slots,tiles,stok,swt,wc,counts))=>{
+            let need_tok=(total_tokens*top_k) as usize;
+            if tok_slots.is_null()||sorted_tok.is_null()||sorted_wt.is_null()||tiles_out.is_null()||wave_counts_out.is_null()||out_counts.is_null(){ set_err("null prefill slot output"); return -1; }
+            if (tiles.len() as i32)>tiles_cap||(wc.len() as i32)>wave_cap{ set_err("prefill slot capacity"); return -1; }
+            unsafe{
+                std::ptr::copy_nonoverlapping(slots.as_ptr(),tok_slots,need_tok.min(slots.len()));
+                if need_tok>slots.len(){ /* slots vec already full size when total>=0 */ }
+                if !stok.is_empty(){ std::ptr::copy_nonoverlapping(stok.as_ptr(),sorted_tok,stok.len()); std::ptr::copy_nonoverlapping(swt.as_ptr(),sorted_wt,swt.len()); }
+                if !tiles.is_empty(){ std::ptr::copy_nonoverlapping(tiles.as_ptr(),tiles_out,tiles.len()); }
+                if !wc.is_empty(){ std::ptr::copy_nonoverlapping(wc.as_ptr(),wave_counts_out,wc.len()); }
+                std::ptr::copy_nonoverlapping(counts.as_ptr(),out_counts,counts.len());
+            }
+            // sorted tok/wt are i32/f32 separate buffers: Java passes int[] for tok via sorted_tok typed i32* in JNI (see header)
+            0
+        },Err(e)=>{set_err(&e);-1}}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prefill_group_plan(width:i32,hidden:i32,flags:i32,cache_budget:i64,unique:i64,experts:i64,out:*mut i64)->i32{
+    if out.is_null()||width<=0||hidden<=0||experts<=0{ set_err("invalid prefill group plan"); return -1; }
+    let (w,h)=(width as i64,hidden as i64);
+    let gu=if flags&1!=0{ w*h/8*5 } else { w*h/16*9 };
+    let dn=if flags&4!=0{ w*h/16*11 } else { gu };
+    let bpe=2*gu+dn;
+    let max_per=if bpe>0{ ((cache_budget/4)/bpe).clamp(1,experts) } else { experts };
+    let groups=if max_per>0{ ((unique+max_per-1)/max_per).max(1) } else {1};
+    let v=[gu,dn,bpe,max_per,groups];
+    unsafe{ std::ptr::copy_nonoverlapping(v.as_ptr(),out,v.len()); }
+    0
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prefill_outer_slabs(total:i64,out:*mut i64,cap:i32)->i32{
+    if total<0||out.is_null(){ set_err("invalid prefill slab total"); return -1; }
+    let mut v:Vec<i64>=Vec::new(); let mut rem=total;
+    while rem>0{ let p=rem.min(24576); v.push(p); rem-=p; }
+    if (v.len() as i32)>cap{ set_err("prefill slab capacity"); return -1; }
+    if !v.is_empty(){ unsafe{ std::ptr::copy_nonoverlapping(v.as_ptr(),out,v.len()); } }
+    v.len() as i32
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prefill_capture_window(token_count:i64,cap_k:i64)->i64{
+    if cap_k>0{ token_count.min(2048) } else {0}
+}
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_prefill_capture_slot(cap_ids:*const i32,n:i32,layer:i32)->i32{
+    let v=match i32_slice(cap_ids,n){Ok(v)=>v,Err(e)=>{set_err(&e);return -1;}};
+    for (i,&id) in v.iter().enumerate(){ if id+1==layer{ return i as i32; } }
+    -1
+}
+// scheduler.rs multimodal_lcp. keys flattened [start,nTokens,hash]*.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_scheduler_multimodal_lcp(
+    ta:*const i32,na:i32,tb:*const i32,nb:i32,ka:*const i64,nka:i32,kb:*const i64,nkb:i32)->i32{
+    let run=||->Result<i32,String>{
+        let av=i32_slice(ta,na)?; let bv=i32_slice(tb,nb)?;
+        let kav=i64_slice(ka,nka)?; let kbv=i64_slice(kb,nkb)?;
+        if nka%3!=0||nkb%3!=0{ return Err("invalid image span keys".into()); }
+        let mut lcp=av.iter().zip(bv.iter()).take_while(|(a,b)|a==b).count() as i64;
+        let a_keys:Vec<&[i64]>=kav.chunks_exact(3).filter(|k|k[0]<lcp).collect();
+        let b_keys:Vec<&[i64]>=kbv.chunks_exact(3).filter(|k|k[0]<lcp).collect();
+        if a_keys.is_empty()&&b_keys.is_empty(){ return Ok(lcp as i32); }
+        let mut ia=a_keys.into_iter(); let mut ib=b_keys.into_iter();
+        loop{
+            match (ia.next(),ib.next()){
+                (Some(a),Some(b))=>{
+                    if a!=b{ lcp=lcp.min(a[0].min(b[0])); break; }
+                    if a[0]+a[1]>lcp{ lcp=a[0]; break; }
+                }
+                (Some(a),None)=>{ lcp=lcp.min(a[0]); break; }
+                (None,Some(b))=>{ lcp=lcp.min(b[0]); break; }
+                (None,None)=>break,
+            }
+        }
+        Ok(lcp as i32)
+    };
+    match run(){Ok(v)=>v,Err(e)=>{set_err(&e);-1}}
+}
+// scheduler.rs trim_entry_snapshots on sorted unique positions.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_scheduler_trim_snapshots(pos:*const i64,n:i32,max_keep:i64,out:*mut i64,cap:i32)->i32{
+    let run=||->Result<Vec<i64>,String>{
+        let mut v=i64_slice(pos,n)?;
+        if max_keep<=0{ return Ok(vec![]); }
+        if (v.len() as i64)<=max_keep{ return Ok(v); }
+        if max_keep==1{ let last=*v.last().unwrap(); return Ok(vec![last]); }
+        let first=v.remove(0);
+        let keep_tail=(max_keep-1) as usize;
+        let drop_n=v.len().saturating_sub(keep_tail);
+        v.drain(..drop_n);
+        v.insert(0,first);
+        Ok(v)
+    };
+    match run(){
+        Ok(v)=>{
+            if (v.len() as i32)>cap||(out.is_null()){ set_err("trim snapshots capacity"); return -1; }
+            if !v.is_empty(){ unsafe{ std::ptr::copy_nonoverlapping(v.as_ptr(),out,v.len()); } }
+            v.len() as i32
+        },Err(e)=>{set_err(&e);-1}}
+}
+// scheduler.rs select_prefill_checkpoints (faithful port).
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_scheduler_select_checkpoints(raw:*const i64,n:i32,cached_len:i64,prompt_len:i64,out:*mut i64,cap:i32)->i32{
+    let run=||->Result<Vec<i64>,String>{
+        let rv=i64_slice(raw,n)?;
+        if prompt_len<=cached_len+2{ return Ok(vec![]); }
+        let min_gap=if prompt_len-cached_len>=1024{256}else{1};
+        let mut semantic:Vec<i64>=rv.into_iter().filter(|&cp|cp>cached_len&&cp<prompt_len).collect();
+        semantic.sort_unstable(); semantic.dedup();
+        let first_semantic=semantic.first().copied();
+        let last_semantic=semantic.last().copied().filter(|&cp|prompt_len-cp>=4);
+        let mut cands=semantic;
+        let periodic_start=first_semantic.unwrap_or(cached_len);
+        if prompt_len-periodic_start>=8192{
+            let mut pp=((periodic_start/4096)+1)*4096;
+            while pp+1024<prompt_len{
+                if !cands.iter().any(|&c|(c-pp).abs()<1024){ cands.push(pp); }
+                pp+=4096;
+            }
+        }
+        cands.sort_unstable(); cands.dedup();
+        if cands.is_empty(){ return Ok(cands); }
+        let mut spaced:Vec<i64>=Vec::new();
+        for cp in cands{
+            let is_anchor=Some(cp)==first_semantic||Some(cp)==last_semantic;
+            if !is_anchor&&prompt_len-cached_len>=1024{
+                if cp-cached_len<min_gap||prompt_len-cp<min_gap{ continue; }
+            }
+            if spaced.last().is_none_or(|&prev| is_anchor||cp-prev>=min_gap){ spaced.push(cp); }
+        }
+        if spaced.len()>5{
+            let first=first_semantic.unwrap_or(spaced[0]);
+            let mid=spaced[spaced.len()/2];
+            let tail=&spaced[spaced.len()-3..];
+            let mut outv=vec![first];
+            if mid>first&&mid<tail[0]{ outv.push(mid); }
+            for &t in tail{ if t>*outv.last().unwrap(){ outv.push(t); } }
+            Ok(outv)
+        } else { Ok(spaced) }
+    };
+    match run(){
+        Ok(v)=>{
+            if (v.len() as i32)>cap||out.is_null(){ set_err("select checkpoints capacity"); return -1; }
+            if !v.is_empty(){ unsafe{ std::ptr::copy_nonoverlapping(v.as_ptr(),out,v.len()); } }
+            v.len() as i32
+        },Err(e)=>{set_err(&e);-1}}
+}
+// scheduler.rs build() option validation.
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_scheduler_validate_options(max_seq:i64,token_budget:i64,lookahead:i64,has_dflash:i32,max_drafts:i64)->i32{
+    if max_seq==0||max_seq>=(i32::MAX as i64){ set_err("max_sequences must be between 1 and i32::MAX - 1"); return -1; }
+    if token_budget==0||token_budget>(i32::MAX as i64){ set_err("token_budget must be between 1 and i32::MAX"); return -1; }
+    if has_dflash!=0&&(lookahead==0||lookahead>max_drafts){ set_err(&format!("DFlash2 max_drafts must be between 1 and {max_drafts}")); return -1; }
+    0
+}
+// scheduler/lookahead.rs counters (digit fields).
+#[unsafe(no_mangle)] pub extern "C" fn nb_inferrax_lookahead_counters(ids:*const i32,n:i32,digits:*const i32,cap:i64,out:*mut i32,out_cap:i32)->i32{
+    let run=||->Result<Option<Vec<i32>>,String>{
+        let mut v=i32_slice(ids,n)?; let dig=i32_slice(digits,10)?;
+        if dig.len()!=10{ return Err("invalid digit ids".into()); }
+        let is_digit=|t:i32| dig.contains(&t);
+        let end=match v.iter().rev().take(33).position(|id|is_digit(*id)){Some(e)=>e,None=>return Ok(None)};
+        if end==0{ return Ok(None); }
+        let sep_start=v.len()-end;
+        let separator=v[sep_start..].to_vec();
+        let mut values=[0i64;3];
+        {
+            let mut cur=v.clone();
+            for value in values.iter_mut(){
+                if cur.len()<separator.len()||cur[cur.len()-separator.len()..]!=separator[..]{ return Ok(None); }
+                cur.truncate(cur.len()-separator.len());
+                let length={ let mut c=0usize; for id in cur.iter().rev().take(20){ if is_digit(*id){c+=1;}else{break;} } c };
+                if !(1..=19).contains(&length){ return Ok(None); }
+                let (prefix,field)=cur.split_at(cur.len()-length);
+                if length>1&&field[0]==dig[0]{ return Ok(None); }
+                let mut val: i64=0;
+                for id in field{
+                    let digit=match dig.iter().position(|d|d==id){Some(d)=>d as i64,None=>return Ok(None)};
+                    val=match val.checked_mul(10).and_then(|x|x.checked_add(digit)){Some(x)=>x,None=>return Ok(None)};
+                }
+                *value=val;
+                cur=prefix.to_vec();
+            }
+            let _=&mut v;
+        }
+        let [mut last,middle,first]=values;
+        let step=last-middle;
+        if step!=middle-first||step==0{ return Ok(None); }
+        if cap<0{ return Err("invalid lookahead cap".into()); }
+        let mut outv:Vec<i32>=Vec::new();
+        while (outv.len() as i64)<cap{
+            let next=match last.checked_add(step).filter(|&x|x>=0){Some(x)=>x,None=>break};
+            let field=next.to_string();
+            let tokens:Vec<i32>=field.bytes().map(|b| dig[(b-b'0') as usize]).collect();
+            let mut chain:Vec<i32>=tokens; chain.extend(separator.iter().copied());
+            let take=((cap as usize)-outv.len()).min(chain.len());
+            outv.extend_from_slice(&chain[..take]);
+            last=next;
+        }
+        Ok(Some(outv))
+    };
+    match run(){
+        Ok(Some(v))=>{
+            if (v.len() as i32)>out_cap||out.is_null(){ set_err("lookahead counters capacity"); return -1; }
+            if !v.is_empty(){ unsafe{ std::ptr::copy_nonoverlapping(v.as_ptr(),out,v.len()); } }
+            v.len() as i32
+        },
+        Ok(None)=>-2,
+        Err(e)=>{set_err(&e);-1}}
+}
+
